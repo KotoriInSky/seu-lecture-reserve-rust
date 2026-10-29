@@ -10,7 +10,7 @@
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **87 项**（58 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 85 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **100 项**（71 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 98 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
@@ -23,7 +23,7 @@
 | 路径 | 内容 | 关键点 |
 | --- | --- | --- |
 | `src/main.rs` | 只调用 `cli::main()` 并按返回值退出 | 唯一可执行入口 |
-| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` 提示符/`/` 命令/历史/补全；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` login/logout/list/config；`book.rs` book；`wait.rs` watch/等待开放；`submit.rs` 唯一写路径（`LiveBackend`、`--fast` 回退、延迟复查）；`signal.rs` Ctrl+C 分阶段；`diag.rs` doctor/ocr；`log.rs` -v/--log-file 与脱敏；`interactive.rs` 菜单与菜单预约流程；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
+| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` REPL 循环/`/` 命令/历史/补全；`tui.rs` 仿 Claude Code 输入框（布局与按键为纯函数，可单测）；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` login/logout/list/config；`book.rs` book；`wait.rs` watch/等待开放；`submit.rs` 唯一写路径（`LiveBackend`、`--fast` 回退、延迟复查）；`signal.rs` Ctrl+C 分阶段；`diag.rs` doctor/ocr；`log.rs` -v/--log-file 与脱敏；`interactive.rs` 菜单与菜单预约流程；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
 | `src/auth.rs` | 统一认证 CAS：RSA 加密、短信二次认证、302 `service` 解析、Cookie 会话、`SchoolClient`、`SessionExpired` | 不写明文凭据；`checked_response` 识别会话失效 |
 | `src/api.rs` | `queryActivityList.do`、`queryMyActivityList.do`、`appiontCheck.do`、`vcode.do`、`addReservation.do` 的请求与解析 | 状态判定：可预约/未开放/预约已结束/名额已满/已预约/已取消 |
 | `src/domain.rs` | `Lecture`、`Preferences`、`conflicts`、`selected_conflicts`、`filter_lectures` | 纯逻辑，最好写单测 |

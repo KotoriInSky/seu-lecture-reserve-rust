@@ -11,6 +11,7 @@ mod repl;
 mod session;
 mod signal;
 mod submit;
+mod tui;
 mod wait;
 
 use crate::config::{Config, Loaded, Store};

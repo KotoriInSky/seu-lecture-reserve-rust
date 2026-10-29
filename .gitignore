@@ -13,3 +13,4 @@ __pycache__/
 /preferences.toml
 /session*.json
 /credentials*.json
+*.log

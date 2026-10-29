@@ -3,6 +3,7 @@ use super::exit::{self, ErrorKind};
 use super::interactive::{self, MenuAction};
 use super::prompt::Terminal;
 use super::session::Session;
+use super::tui;
 use super::{
     BookArgs, ConfigCommand, Ctx, ListArgs, LoginArgs, OcrCommand, WatchArgs, book, commands, diag,
     wait,
@@ -522,40 +523,183 @@ impl Highlighter for ReplHelper {
 impl Validator for ReplHelper {}
 impl Helper for ReplHelper {}
 
+/// History file lines in rustyline's `#V2` format (`\\` and `\n` escaped),
+/// so both prompts share one file.
+pub fn parse_history(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| *l != "#V2" && !l.is_empty())
+        .map(|l| {
+            let mut out = String::new();
+            let mut chars = l.chars();
+            while let Some(c) = chars.next() {
+                match (c, c == '\\') {
+                    (_, true) => match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    },
+                    (c, false) => out.push(c),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+pub fn format_history(lines: &[String]) -> String {
+    let mut out = String::from("#V2\n");
+    for line in lines {
+        out.push_str(&line.replace('\\', "\\\\").replace('\n', "\\n"));
+        out.push('\n');
+    }
+    out
+}
+
+const MAX_HISTORY: usize = 500;
+
+enum Read {
+    Line(String),
+    Interrupted,
+    Eof,
+}
+
+/// The boxed Claude Code–style prompt, or rustyline as a fallback.
+enum Reader {
+    Boxed(Box<tui::Editor>, ReplHelper),
+    Simple(Box<Editor<ReplHelper, DefaultHistory>>),
+}
+impl Reader {
+    fn new(ctx: &Ctx, history: Option<&std::path::Path>) -> Result<Self> {
+        let color = std::io::stdout().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none()
+            && ctx.config.output.color != crate::config::Color::Never;
+        let boxed = std::io::stdout().is_terminal()
+            && std::env::var("TERM").map_or(true, |t| t != "dumb")
+            && crossterm::terminal::size().is_ok_and(|(w, _)| w >= 40)
+            && ctx.config.ui.get("prompt").and_then(|v| v.as_str()) != Some("simple");
+        let helper = ReplHelper {
+            dim: color,
+            ..ReplHelper::new()
+        };
+        if boxed {
+            let lines = history
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| parse_history(&t))
+                .unwrap_or_default();
+            return Ok(Self::Boxed(
+                Box::new(tui::Editor::new(lines, color)),
+                helper,
+            ));
+        }
+        let config = rustyline::Config::builder()
+            .max_history_size(MAX_HISTORY)?
+            .history_ignore_dups(true)?
+            .auto_add_history(false)
+            .build();
+        let mut editor: Editor<ReplHelper, DefaultHistory> = Editor::with_config(config)?;
+        editor.set_helper(Some(helper));
+        editor.bind_sequence(
+            KeyEvent(KeyCode::Esc, Modifiers::NONE),
+            Cmd::Kill(Movement::WholeLine),
+        );
+        if let Some(path) = history {
+            // A missing or unreadable history file only means an empty history.
+            let _ = editor.load_history(path);
+        }
+        Ok(Self::Simple(Box::new(editor)))
+    }
+    fn boxed(&self) -> bool {
+        matches!(self, Self::Boxed(..))
+    }
+    fn read(&mut self, status: &str) -> Result<Read> {
+        match self {
+            Self::Boxed(editor, helper) => Ok(match editor.read_line(helper, status)? {
+                tui::ReadResult::Line(line) => Read::Line(line),
+                tui::ReadResult::Interrupted => Read::Interrupted,
+                tui::ReadResult::Eof => Read::Eof,
+            }),
+            Self::Simple(editor) => match editor.readline(PROMPT) {
+                Ok(line) => Ok(Read::Line(line)),
+                Err(rustyline::error::ReadlineError::Interrupted) => Ok(Read::Interrupted),
+                Err(rustyline::error::ReadlineError::Eof) => Ok(Read::Eof),
+                Err(e) => Err(e.into()),
+            },
+        }
+    }
+    fn add_history(&mut self, line: &str) {
+        match self {
+            Self::Boxed(editor, _) => {
+                let history = &mut editor.state.history;
+                if history.last().map(String::as_str) != Some(line) {
+                    history.push(line.to_owned());
+                }
+                let excess = history.len().saturating_sub(MAX_HISTORY);
+                history.drain(..excess);
+            }
+            Self::Simple(editor) => {
+                let _ = editor.add_history_entry(line);
+            }
+        }
+    }
+    fn save(&mut self, path: &std::path::Path) -> Result<()> {
+        match self {
+            Self::Boxed(editor, _) => {
+                std::fs::write(path, format_history(&editor.state.history))?;
+            }
+            Self::Simple(editor) => editor.save_history(path)?,
+        }
+        Ok(())
+    }
+}
+
+impl tui::Assist for ReplHelper {
+    fn suggest(&self, before: &str) -> (usize, Vec<tui::Suggestion>) {
+        let (start, found) = self.candidates(before);
+        let items = found
+            .into_iter()
+            .map(|text| {
+                let about = text
+                    .strip_prefix('/')
+                    .and_then(|name| self.abouts.iter().find(|(n, _)| n == name))
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                tui::Suggestion { text, about }
+            })
+            .collect();
+        (start, items)
+    }
+    fn footer(&self, line: &str) -> String {
+        if line.is_empty() {
+            return BOX_IDLE.into();
+        }
+        if line.starts_with('/') && !line.contains(' ') {
+            return "Tab 补全 · ↑↓ 选择 · 回车 执行 · Esc 收起".into();
+        }
+        match self.hint_for(line) {
+            Some(options) if line.ends_with(' ') => format!("可用参数：{options}"),
+            _ => "回车 执行 · Esc 清空 · Ctrl+U 删到行首".into(),
+        }
+    }
+}
+
+const BOX_IDLE: &str = "回车 菜单 · / 命令 · ↑↓ 历史 · Ctrl+D 退出";
+
 pub fn run(mut ctx: Ctx) -> Result<()> {
     let mut slot: Option<Session> = None;
-    let config = rustyline::Config::builder()
-        .max_history_size(500)?
-        .history_ignore_dups(true)?
-        .auto_add_history(false)
-        .build();
-    let mut editor: Editor<ReplHelper, DefaultHistory> = Editor::with_config(config)?;
-    let dim = std::io::stdout().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none()
-        && ctx.config.output.color != crate::config::Color::Never;
-    editor.set_helper(Some(ReplHelper {
-        dim,
-        ..ReplHelper::new()
-    }));
-    editor.bind_sequence(
-        KeyEvent(KeyCode::Esc, Modifiers::NONE),
-        Cmd::Kill(Movement::WholeLine),
-    );
     let history = (!ctx.no_history).then(|| ctx.store.dir.join("history"));
-    if let Some(path) = &history {
-        // A missing or unreadable history file only means an empty history.
-        let _ = editor.load_history(path);
-    }
+    let mut reader = Reader::new(&ctx, history.as_deref())?;
     println!("东南大学讲座预约 · 交互模式        /help 查看命令");
     if !storage::persistence_available() {
         println!("当前平台仅在内存中保留账号和会话，退出后需重新登录。");
     }
-    println!("{}    {KEYS}", status_line(&ctx, &slot));
+    if !reader.boxed() {
+        println!("{}    {KEYS}", status_line(&ctx, &slot));
+    }
     let mut interrupted = false;
     loop {
-        let line = match editor.readline(PROMPT) {
-            Ok(line) => line,
-            Err(rustyline::error::ReadlineError::Interrupted) => {
+        let line = match reader.read(&status_line(&ctx, &slot))? {
+            Read::Line(line) => line,
+            Read::Interrupted => {
                 if interrupted {
                     break;
                 }
@@ -563,8 +707,7 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
                 println!("（再按一次 Ctrl+C 退出，或输入 /quit）");
                 continue;
             }
-            Err(rustyline::error::ReadlineError::Eof) => break,
-            Err(e) => return Err(e.into()),
+            Read::Eof => break,
         };
         interrupted = false;
         let flow = match classify(&line) {
@@ -596,7 +739,7 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
             }
             Ok(Input::Command(words)) => {
                 // Only recognised commands enter history, never free text.
-                let _ = editor.add_history_entry(line.trim());
+                reader.add_history(line.trim());
                 dispatch(&mut ctx, &mut slot, words)
             }
         };
@@ -608,11 +751,14 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
         if let Some(session) = &slot {
             let _ = session.client.save_session();
         }
-        // Keep the state visible above the next prompt after every command.
-        println!("\n{}", status_line(&ctx, &slot));
+        // The boxed prompt shows the state in its footer; the simple one
+        // reprints it above the next prompt.
+        if !reader.boxed() {
+            println!("\n{}", status_line(&ctx, &slot));
+        }
     }
     if let Some(path) = &history
-        && let Err(e) = editor.save_history(path)
+        && let Err(e) = reader.save(path)
     {
         eprintln!("命令历史保存失败：{e}");
     }
@@ -706,6 +852,30 @@ mod tests {
         let watch = Line::try_parse_from(["watch", "--interval", "10s", "--exit-on-open"]).unwrap();
         assert!(matches!(watch.command, ReplCommand::Watch(ref w) if w.exit_on_open));
         BookLine::command().debug_assert();
+    }
+
+    #[test]
+    fn history_file_round_trips_rustyline_format() {
+        let lines = vec![
+            "/config set ocr.model E:\\m.onnx".to_owned(),
+            "/list".to_owned(),
+        ];
+        let text = format_history(&lines);
+        assert!(text.starts_with("#V2\n"));
+        assert!(text.contains("E:\\\\m.onnx"));
+        assert_eq!(parse_history(&text), lines);
+    }
+
+    #[test]
+    fn box_assist_describes_commands() {
+        use tui::Assist;
+        let h = ReplHelper::new();
+        let (start, items) = h.suggest("/li");
+        assert_eq!(start, 0);
+        assert_eq!(items[0].text, "/list");
+        assert_eq!(items[0].about, "只读列出讲座");
+        assert!(h.footer("").contains("Ctrl+D"));
+        assert!(h.footer("/list ").starts_with("可用参数"));
     }
 
     #[test]

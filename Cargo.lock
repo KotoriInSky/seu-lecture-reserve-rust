@@ -1823,6 +1823,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "cookie_store",
+ "crossterm",
  "ctrlc",
  "directories",
  "image",
@@ -1837,6 +1838,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "unicode-width",
  "url",
  "windows-sys 0.61.2",
 ]
