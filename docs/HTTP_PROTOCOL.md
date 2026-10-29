@@ -35,7 +35,7 @@
 
 讲座 ID 为 WID，已有预约优先使用 HD_WID。标题 JZMC、类别 JZXL_DISPLAY、地点 JZDD、开始/结束 JZSJ/HDJSSJ。时间按 UTC+08:00 解析，以响应中的服务端时间判断开放状态。
 
-入口或业务接口可能先 307 到学校 VPN 网关 `vpn.seu.edu.cn`（未登录时），再跳到统一认证，`service` 可能指向 `vpn.seu.edu.cn`；程序沿重定向链完成同一套 CAS 登录，回跳链允许经过 `vpn.seu.edu.cn`，业务请求仍直接访问 `ehall.seu.edu.cn`（2026-10-29 按用户反馈调整，尚未实测）。业务接口被重定向到 `vpn.seu.edu.cn` 视为会话失效。`doctor --network` 只对入口页发一次不带 Cookie、不跟随重定向的 GET，按 `Location` 判断是统一认证还是其他域名。预约开放和截止时间分别为 `YYKSSJ`、`YYJSSJ`（等待开放时与 `xtdqsj` 一起用于估算服务器时钟和轮询节奏，不另发请求）；总名额为 `HDZRS`，已预约人数来自 `hdrsList[].YYRS`。
+入口或业务接口可能 307 到学校 VPN `vpn.seu.edu.cn`。2026-10-29 核实：该 VPN 是深信服 aTrust，根路径 302 到单页门户 `/portal/`；公开配置 `/passport/v1/public/authConfig` 中“校内人员”为 `auth/cas`，其入口 `/passport/v1/public/casLogin?sfDomain=CAS-auth` 302 到同一统一认证，`service=https://vpn.seu.edu.cn:443/passport/v1/auth/cas?sfDomain=CAS-auth`。程序停在 VPN 门户时改走该入口，完成同一套 CAS 登录，回跳链允许经过 `vpn.seu.edu.cn`；业务请求仍直接访问 `ehall.seu.edu.cn`。门户配置 `clientInstallMode=force`，校外是否还需 aTrust 客户端隧道才能访问办事大厅尚未实测。业务接口被重定向到 `vpn.seu.edu.cn` 视为会话失效。`doctor --network` 只对入口页发一次不带 Cookie、不跟随重定向的 GET，按 `Location` 判断是统一认证还是其他域名。预约开放和截止时间分别为 `YYKSSJ`、`YYJSSJ`（等待开放时与 `xtdqsj` 一起用于估算服务器时钟和轮询节奏，不另发请求）；总名额为 `HDZRS`，已预约人数来自 `hdrsList[].YYRS`。
 
 验证码错误响应已观察到 `code=-1`，提示“验证码错误，请重试！注意不要同时使用多台设备进行预约操作。”独立登录会话之间也观察到验证码相互失效，因此客户端按顺序完成取验证码、识别和提交。
 

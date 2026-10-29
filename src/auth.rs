@@ -21,6 +21,9 @@ impl std::fmt::Display for SessionExpired {
 impl std::error::Error for SessionExpired {}
 
 const VPN_HOST: &str = "vpn.seu.edu.cn";
+/// The VPN (Sangfor aTrust) "校内人员" login: it redirects to the same unified
+/// authentication with a VPN `service`. Verified 2026-10-29.
+const VPN_CAS_LOGIN: &str = "https://vpn.seu.edu.cn/passport/v1/public/casLogin?sfDomain=CAS-auth";
 
 fn school_url(url: &url::Url) -> bool {
     matches!(url.scheme(), "http" | "https")
@@ -266,9 +269,17 @@ impl SchoolClient {
     /// authentication page and return its `service`; `None` if already signed in.
     fn login_service(&self) -> Result<Option<String>> {
         let mut url = url::Url::parse(ENTRY)?;
-        for _ in 0..8 {
+        let mut via_vpn = false;
+        for _ in 0..10 {
             let response = send(self.login_http.get(url.clone()))?;
             if response.status().is_success() {
+                // The VPN portal page is a single-page app; its CAS login
+                // entry leads to the unified authentication instead.
+                if url.host_str() == Some(VPN_HOST) && !via_vpn {
+                    via_vpn = true;
+                    url = url::Url::parse(VPN_CAS_LOGIN)?;
+                    continue;
+                }
                 ensure!(
                     url.host_str() == Some("ehall.seu.edu.cn"),
                     "学校登录入口停在 {}，未进入统一认证页",
@@ -461,14 +472,16 @@ mod tests {
         )
         .unwrap();
         assert!(service_from_login_url(&u).is_err());
+        // Observed 2026-10-29 from the VPN "校内人员" login entry.
         let u = url::Url::parse(
-            "https://auth.seu.edu.cn/dist/#/dist/main/login?service=https%3A%2F%2Fvpn.seu.edu.cn%2Flogin%3Fcas_login%3Dtrue",
+            "https://auth.seu.edu.cn/dist/#/dist/main/login?service=https%3A%2F%2Fvpn.seu.edu.cn%3A443%2Fpassport%2Fv1%2Fauth%2Fcas%3FsfDomain%3DCAS-auth",
         )
         .unwrap();
         assert_eq!(
             service_from_login_url(&u).unwrap(),
-            "https://vpn.seu.edu.cn/login?cas_login=true"
+            "https://vpn.seu.edu.cn:443/passport/v1/auth/cas?sfDomain=CAS-auth"
         );
+        assert!(url::Url::parse(VPN_CAS_LOGIN).is_ok_and(|u| login_chain_url(&u)));
         let u = url::Url::parse(
             "https://auth.seu.edu.cn/dist/#/main/login?service=https%3A%2F%2Fauth.seu.edu.cn%2F",
         )

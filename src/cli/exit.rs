@@ -106,7 +106,10 @@ pub fn hint_for(error: &anyhow::Error, kind: ErrorKind) -> Option<String> {
         ErrorKind::Network => {
             Some("检查网络与代理；校外需先连接学校 VPN，或尝试 --proxy/--no-proxy".into())
         }
-        ErrorKind::Auth => Some("运行 seu-lecture-reserve login 重新登录".into()),
+        ErrorKind::Auth => Some(
+            "运行 seu-lecture-reserve login 重新登录；若已登录仍被重定向到 vpn.seu.edu.cn，说明当前网络需经学校 VPN 访问办事大厅，请先连接 aTrust 客户端"
+                .into(),
+        ),
         _ => None,
     }
 }
