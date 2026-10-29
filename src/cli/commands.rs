@@ -1,8 +1,8 @@
 use super::exit::{CliError, ErrorKind};
-use super::session::{Session, open_client, read_stdin_credentials};
+use super::session::{Session, read_stdin_credentials};
 use super::{ConfigCommand, Ctx, ListArgs, LoginArgs, output};
 use crate::{
-    auth::{SchoolClient, SessionExpired},
+    auth::SessionExpired,
     config::{Config, sibling},
     domain::filter_lectures,
     storage,
@@ -10,7 +10,24 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-pub fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
+/// Reuse the session in `slot` unless the proxy setting changed.
+pub fn session<'a>(
+    ctx: &Ctx,
+    slot: &'a mut Option<Session>,
+    proxy: bool,
+) -> Result<&'a mut Session> {
+    if let Some(old) = slot.take_if(|s| s.proxy != proxy) {
+        old.client.save_session()?;
+    }
+    if slot.is_none() {
+        *slot = Some(Session::open(ctx, proxy)?);
+    }
+    let session = slot.as_mut().unwrap();
+    session.begin();
+    Ok(session)
+}
+
+pub fn login(ctx: &Ctx, args: &LoginArgs, slot: &mut Option<Session>) -> Result<()> {
     let proxy = ctx.config.network.system_proxy;
     if args.check {
         if !storage::persistence_available() {
@@ -23,7 +40,7 @@ pub fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
         if !ctx.store.session_path().exists() {
             return Err(CliError::new(ErrorKind::Auth, "尚未保存登录会话").into());
         }
-        return match open_client(ctx, proxy)?.lectures() {
+        return match Session::open(ctx, proxy)?.client.lectures() {
             Ok(_) => report(ctx, "会话有效。", json!({"logged_in": true})),
             Err(e) if e.downcast_ref::<SessionExpired>().is_some() => {
                 Err(CliError::new(ErrorKind::Auth, "登录会话已失效").into())
@@ -32,22 +49,22 @@ pub fn login(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
         };
     }
     if args.credentials_stdin {
-        let credentials = read_stdin_credentials()?;
-        let mut session = Session::new(ctx, SchoolClient::new_ephemeral(proxy)?, Some(credentials));
-        session.login()?;
-        session.read(|c| c.lectures())?;
+        let mut session = Session::ephemeral(proxy, read_stdin_credentials()?)?;
+        session.login(ctx)?;
+        session.read(ctx, |c| c.lectures())?;
+        *slot = Some(session);
         return report(
             ctx,
             "登录成功（仅内存会话，未写入任何文件）。",
             json!({"logged_in": true, "persisted": false}),
         );
     }
-    let mut session = Session::new(ctx, open_client(ctx, proxy)?, None);
+    let session = session(ctx, slot, proxy)?;
     if args.force {
         ctx.info("正在重新认证……");
-        session.login()?;
+        session.login(ctx)?;
     }
-    session.read(|c| c.lectures())?;
+    session.read(ctx, |c| c.lectures())?;
     session.client.save_session()?;
     let persisted = storage::persistence_available();
     let message = match (session.renewed() || args.force, persisted) {
@@ -71,7 +88,8 @@ fn report(ctx: &Ctx, message: &str, value: Value) -> Result<()> {
     }
 }
 
-pub fn logout(ctx: &Ctx, all: bool) -> Result<()> {
+pub fn logout(ctx: &Ctx, all: bool, slot: &mut Option<Session>) -> Result<()> {
+    *slot = None;
     if !storage::persistence_available() {
         return report(
             ctx,
@@ -99,7 +117,7 @@ pub fn logout(ctx: &Ctx, all: bool) -> Result<()> {
     report(ctx, message, json!({ "removed": removed }))
 }
 
-pub fn list(ctx: Ctx, args: &ListArgs) -> Result<()> {
+pub fn list(ctx: &Ctx, args: &ListArgs, slot: &mut Option<Session>) -> Result<()> {
     let mut config = ctx.config.clone();
     args.filter.apply(&mut config);
     config.validate()?;
@@ -107,10 +125,10 @@ pub fn list(ctx: Ctx, args: &ListArgs) -> Result<()> {
         ctx.save(&config)?;
         ctx.info(format!("已把本次筛选写回 {}", ctx.store.file.display()));
     }
-    let mut session = Session::new(&ctx, open_client(&ctx, config.network.system_proxy)?, None);
+    let session = session(ctx, slot, config.network.system_proxy)?;
     ctx.info("正在读取讲座……");
-    let listing = session.read(|c| c.lectures())?;
-    let booked = session.read(|c| c.bookings())?;
+    let listing = session.read(ctx, |c| c.lectures())?;
+    let booked = session.read(ctx, |c| c.bookings())?;
     session.client.save_session()?;
     let shown = if args.candidates {
         filter_lectures(
@@ -176,7 +194,7 @@ fn check_ocr_path(key: &str, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn config(ctx: Ctx, command: ConfigCommand) -> Result<()> {
+pub fn config(ctx: &Ctx, command: ConfigCommand) -> Result<()> {
     match command {
         ConfigCommand::Path => {
             let value = json!({
@@ -201,7 +219,7 @@ pub fn config(ctx: Ctx, command: ConfigCommand) -> Result<()> {
         ConfigCommand::Show => output::print_json(&serde_json::to_value(&ctx.config)?),
         ConfigCommand::Get { key } => {
             let value = ctx.config.get(&key)?;
-            show_value(&ctx, &key, &value)
+            show_value(ctx, &key, &value)
         }
         ConfigCommand::Set {
             key,
@@ -225,7 +243,7 @@ pub fn config(ctx: Ctx, command: ConfigCommand) -> Result<()> {
             ctx.save(&config)?;
             let value = config.get(&key)?;
             if ctx.json {
-                return show_value(&ctx, &key, &value);
+                return show_value(ctx, &key, &value);
             }
             ctx.info(format!("已设置 {key} = {value}"));
             Ok(())
@@ -237,7 +255,7 @@ pub fn config(ctx: Ctx, command: ConfigCommand) -> Result<()> {
             ctx.info(format!("已恢复 {key} 的默认值"));
             Ok(())
         }
-        ConfigCommand::Edit => edit(&ctx),
+        ConfigCommand::Edit => edit(ctx),
         ConfigCommand::Init { force } => {
             ensure!(
                 force || !ctx.store.file.exists(),

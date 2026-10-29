@@ -6,11 +6,11 @@
 ## 0. 30 秒速览
 
 - **项目**：东南大学讲座预约的 **Rust CLI 1.0.0**（edition 2024，GPL-3.0-only），交互式终端菜单；不是服务端，也不使用 Selenium。
-- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进交互菜单；子命令 `login`/`logout`/`list`/`config`/`version`（CLI 2.0 M1，见 `docs/CLI_SPEC.md`）。预约仍只在交互菜单中、人工确认；无无人值守模式。
+- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`config`/`version`（CLI 2.0 M1–M2，见 `docs/CLI_SPEC.md`）。预约仍只在交互菜单中、人工确认；无无人值守模式。
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **56 项**（33 单元 + 15 `tests/core.rs` + 8 `tests/cli.rs`；Linux 为 54 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **66 项**（42 单元 + 15 `tests/core.rs` + 9 `tests/cli.rs`；Linux 为 64 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
@@ -23,7 +23,7 @@
 | 路径 | 内容 | 关键点 |
 | --- | --- | --- |
 | `src/main.rs` | 只调用 `cli::main()` 并按返回值退出 | 唯一可执行入口 |
-| `src/cli/` | `mod.rs` clap 定义与分发；`commands.rs` 子命令；`interactive.rs` 菜单、`LiveBackend`、预约编排；`session.rs` 凭据/会话/一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
+| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` 提示符/`/` 命令/历史/补全；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` 子命令；`interactive.rs` 菜单、`LiveBackend`、预约编排；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
 | `src/auth.rs` | 统一认证 CAS：RSA 加密、短信二次认证、302 `service` 解析、Cookie 会话、`SchoolClient`、`SessionExpired` | 不写明文凭据；`checked_response` 识别会话失效 |
 | `src/api.rs` | `queryActivityList.do`、`queryMyActivityList.do`、`appiontCheck.do`、`vcode.do`、`addReservation.do` 的请求与解析 | 状态判定：可预约/未开放/预约已结束/名额已满/已预约/已取消 |
 | `src/domain.rs` | `Lecture`、`Preferences`、`conflicts`、`selected_conflicts`、`filter_lectures` | 纯逻辑，最好写单测 |
@@ -52,7 +52,7 @@ cargo build --release --locked
 
 ## 4. 架构链（改代码前先走一遍）
 
-`cli::main` → clap 解析 → `Store::resolve` + `Store::load`（`config.json`；必要时迁移 `preferences.toml`）→ 菜单或子命令 → `Session`（先用已存会话，失效时才取凭据：DPAPI/终端/stdin）→ `SchoolClient::new(session.dpapi, network.system_proxy)` → `login()`（`getChiperKey` → RSA 加密 → `casLogin`；502 走短信；200 走 `loginRedirect`）→ `lectures()` / `bookings()` → `filter_lectures()` → `MultiSelect` → `Ocr::load()` → `run_batch()`（precheck → vcode → OCR → addReservation → 预约记录核验）→ 报告。
+`cli::main` → clap 解析 → `Store::resolve` + `Store::load`（`config.json`；必要时迁移 `preferences.toml`）→ REPL（菜单/`/` 命令）或子命令 → `Session`（先用已存会话，失效时才取凭据：DPAPI/终端/stdin）→ `SchoolClient::new(session.dpapi, network.system_proxy)` → `login()`（`getChiperKey` → RSA 加密 → `casLogin`；502 走短信；200 走 `loginRedirect`）→ `lectures()` / `bookings()` → `filter_lectures()` → `MultiSelect` → `Ocr::load()` → `run_batch()`（precheck → vcode → OCR → addReservation → 预约记录核验）→ 报告。
 
 ## 5. 安全关键不变量（禁止削弱）
 
@@ -68,7 +68,8 @@ cargo build --release --locked
 
 - `cargo run --locked --example check_connection`：**真实登录 + 只读查询**，交互输入；仅在用户明确要求时运行。
 - `--credentials-stdin`：仅从 stdin 读含 `card_number` / `password` 的 JSON，并强制内存会话；适合可信进程管道，避免密码进命令行/临时文件。
-- 主程序 `cargo run --release` 会真实操作学校系统（含预约写入）；未获用户同意不得运行，也不要用脚本驱动这个交互式 TUI。
+- 主程序 `cargo run --release` 会真实操作学校系统（含预约写入）；未获用户同意不得运行，也不要用脚本驱动这个交互式 TUI。离线检查 REPL 可用 `-d target\<临时目录> --no-history` 启动，只看横幅/状态行/`Ctrl+C` 退出，不输入 `/list`、`/login`、`/book`。
+- 交互层新增提示一律走 `Prompt` trait，确认写操作时 `Back` 必须等于"否"（`confirm_submit`）。
 - 子命令 `login`、`list` 会真实登录/查询（只读）；同样仅在用户明确要求时运行。`config`、`version`、`logout`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑。
 - 入口 302 到 VPN 门户 = 网络/代理问题（按 `USER_GUIDE`、`docs/LINUX.md` 排查），不要循环重试。
 - 验证码错误可能只返回 `code=-1` 文案；不要多设备/多会话同时取码，服务端验证码会互相失效。

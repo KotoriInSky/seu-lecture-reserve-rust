@@ -79,6 +79,15 @@ fn interactive_mode_without_terminal_explains_alternatives() {
 }
 
 #[test]
+fn interactive_mode_rejects_json() {
+    let dir = TempDir::new();
+    let out = run(&dir.0, &["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["kind"], "usage");
+}
+
+#[test]
 fn config_set_get_unset_round_trip() {
     let dir = TempDir::new();
     let file = dir.0.join("config.json");

@@ -1,0 +1,592 @@
+//! Interactive REPL: `seu ▸` prompt, `/` commands, history and completion.
+use super::exit::{self, ErrorKind};
+use super::interactive::{self, MenuAction};
+use super::prompt::Terminal;
+use super::session::Session;
+use super::{ConfigCommand, Ctx, ListArgs, LoginArgs, commands};
+use crate::storage;
+use anyhow::{Result, bail};
+use clap::{CommandFactory, Parser, Subcommand};
+use rustyline::completion::{Completer, Pair};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{Cmd, Context, Editor, Helper, KeyCode, KeyEvent, Modifiers, Movement};
+
+const PROMPT: &str = "seu ▸ ";
+const KEYS: &str = "回车 打开菜单 · Esc 返回/清空 · Tab 补全 · ↑↓ 历史 · Ctrl+R 搜索 · ? 帮助";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "/",
+    no_binary_name = true,
+    disable_help_subcommand = true,
+    disable_version_flag = true
+)]
+struct Line {
+    #[command(subcommand)]
+    command: ReplCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReplCommand {
+    /// 登录或检查会话
+    Login(LoginArgs),
+    /// 清除会话（--all 同时删除凭据）
+    Logout {
+        #[arg(long)]
+        all: bool,
+    },
+    /// 只读列出讲座
+    List(ListArgs),
+    /// 选择并预约讲座（需确认）
+    Book,
+    /// 只读监控讲座开放（后续版本）
+    Watch,
+    /// 查看或修改配置；不带参数时编辑筛选与网络偏好
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
+    /// 配置 OCR 文件路径
+    Ocr,
+    /// 环境自检（后续版本）
+    Doctor,
+    /// 打开菜单
+    Menu,
+    /// 显示登录、代理与 OCR 状态
+    Status,
+    /// 帮助；/help <命令> 查看参数
+    Help { command: Option<String> },
+    /// 清屏
+    Clear,
+    /// 显示版本
+    Version,
+    /// 退出
+    #[command(alias = "exit")]
+    Quit,
+}
+
+enum Flow {
+    Continue,
+    Quit,
+}
+
+/// Split a command line into words, honouring "…", '…' and “…” quotes.
+pub fn split_words(line: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => current.push(c),
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '“' => {
+                    quote = Some('”');
+                    in_word = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        bail!("引号没有闭合");
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+fn command_names() -> Vec<String> {
+    Line::command()
+        .get_subcommands()
+        .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn suggest(word: &str) -> Option<String> {
+    command_names()
+        .into_iter()
+        .map(|n| (distance(word, &n), n))
+        .filter(|(d, _)| *d <= 2)
+        .min()
+        .map(|(_, n)| n)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    Menu,
+    Help,
+    Quit,
+    Command(Vec<String>),
+    Unknown(String, Option<String>),
+    NotCommand(Option<String>),
+}
+
+fn classify(line: &str) -> Result<Input> {
+    let line = line.trim();
+    Ok(match line {
+        "" => Input::Menu,
+        "?" => Input::Help,
+        "exit" | "quit" | "q" => Input::Quit,
+        _ => match line.strip_prefix('/') {
+            Some(rest) => {
+                let words = split_words(rest)?;
+                match words.first() {
+                    None => Input::Help,
+                    Some(w) if command_names().contains(w) => Input::Command(words),
+                    Some(w) => Input::Unknown(w.clone(), suggest(w)),
+                }
+            }
+            None => Input::NotCommand(
+                split_words(line)
+                    .ok()
+                    .and_then(|w| w.first().and_then(|w| suggest(w))),
+            ),
+        },
+    })
+}
+
+fn status_line(ctx: &Ctx, slot: &Option<Session>) -> String {
+    let login = if slot.as_ref().is_some_and(|s| s.verified) {
+        "已登录"
+    } else if storage::persistence_available() && ctx.store.session_path().exists() {
+        "会话已保存"
+    } else {
+        "未登录"
+    };
+    let ocr = &ctx.config.ocr;
+    let ocr = if !ocr.is_configured() {
+        "未配置"
+    } else if [&ocr.model, &ocr.dictionary, &ocr.runtime]
+        .iter()
+        .all(|p| p.is_file())
+    {
+        "就绪"
+    } else {
+        "路径失效"
+    };
+    let proxy = if ctx.config.network.system_proxy {
+        "开"
+    } else {
+        "关"
+    };
+    format!("[{login}] [代理:{proxy}] [OCR:{ocr}]")
+}
+
+fn help() {
+    println!("命令：");
+    for sub in Line::command().get_subcommands() {
+        println!(
+            "  /{:<8} {}",
+            sub.get_name(),
+            sub.get_about().map(|s| s.to_string()).unwrap_or_default()
+        );
+    }
+    println!("  回车       打开菜单（菜单中 Esc 返回）");
+    println!("\n按键：{KEYS}；Ctrl+D 或 /quit 退出，根提示符连按两次 Ctrl+C 也会退出。");
+    println!(
+        "示例：/list --candidates --title \"【线上】示例讲座\"    /config set filter.buffer_minutes 15"
+    );
+}
+
+fn reload(ctx: &mut Ctx) -> Result<()> {
+    if ctx.writable {
+        ctx.config = ctx.store.load(|| Ok(false))?.config;
+    }
+    Ok(())
+}
+
+fn dispatch(ctx: &mut Ctx, slot: &mut Option<Session>, words: Vec<String>) -> Result<Flow> {
+    let command = match Line::try_parse_from(words) {
+        Ok(line) => line.command,
+        Err(e) => {
+            let _ = e.print();
+            return Ok(Flow::Continue);
+        }
+    };
+    let mut prompt = Terminal;
+    match command {
+        ReplCommand::Login(args) => {
+            if args.credentials_stdin {
+                bail!("交互模式中请直接使用 /login；--credentials-stdin 仅用于管道");
+            }
+            commands::login(ctx, &args, slot)?;
+        }
+        ReplCommand::Logout { all } => commands::logout(ctx, all, slot)?,
+        ReplCommand::List(args) => commands::list(ctx, &args, slot)?,
+        ReplCommand::Book => interactive::run_action(ctx, &mut prompt, slot, MenuAction::Book)?,
+        ReplCommand::Config { command: None } => {
+            interactive::run_action(ctx, &mut prompt, slot, MenuAction::Preferences)?
+        }
+        ReplCommand::Config {
+            command: Some(command),
+        } => {
+            let result = commands::config(ctx, command);
+            reload(ctx)?;
+            result?;
+        }
+        ReplCommand::Ocr => interactive::run_action(ctx, &mut prompt, slot, MenuAction::Ocr)?,
+        ReplCommand::Watch | ReplCommand::Doctor => {
+            println!("该命令将在后续版本提供。");
+        }
+        ReplCommand::Menu => interactive::run_menu(ctx, &mut prompt, slot)?,
+        ReplCommand::Status => println!("{}", status_line(ctx, slot)),
+        ReplCommand::Help { command: None } => help(),
+        ReplCommand::Help {
+            command: Some(name),
+        } => {
+            let mut root = Line::command();
+            match root.find_subcommand_mut(&name) {
+                Some(sub) => sub.print_help()?,
+                None => println!(
+                    "未知命令 /{name}{}",
+                    suggest(&name)
+                        .map(|s| format!("，是否想输入 /{s}？"))
+                        .unwrap_or_default()
+                ),
+            }
+        }
+        ReplCommand::Clear => print!("\x1b[2J\x1b[H"),
+        ReplCommand::Version => println!("seu-lecture-reserve {}", env!("CARGO_PKG_VERSION")),
+        ReplCommand::Quit => return Ok(Flow::Quit),
+    }
+    Ok(Flow::Continue)
+}
+
+/// Report a command failure without leaving the REPL.
+fn report(error: &anyhow::Error) {
+    let kind = exit::classify(error);
+    if kind == ErrorKind::Cancelled {
+        println!("已返回。");
+        return;
+    }
+    eprintln!("错误：{error:#}");
+    if let Some(hint) = exit::hint_for(error, kind) {
+        eprintln!("提示：{hint}");
+    }
+}
+
+struct ReplHelper {
+    commands: Vec<String>,
+    flags: Vec<(String, Vec<String>)>,
+    config_commands: Vec<String>,
+    config_keys: Vec<String>,
+}
+impl ReplHelper {
+    fn new() -> Self {
+        let root = Line::command();
+        let longs = |c: &clap::Command| -> Vec<String> {
+            c.get_arguments()
+                .filter_map(|a| a.get_long())
+                .map(|l| format!("--{l}"))
+                .collect()
+        };
+        let mut flags = Vec::new();
+        for sub in root.get_subcommands() {
+            flags.push((sub.get_name().to_owned(), longs(sub)));
+            for nested in sub.get_subcommands() {
+                flags.push((
+                    format!("{} {}", sub.get_name(), nested.get_name()),
+                    longs(nested),
+                ));
+            }
+        }
+        let config_commands = root
+            .find_subcommand("config")
+            .map(|c| {
+                c.get_subcommands()
+                    .map(|s| s.get_name().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            commands: command_names(),
+            flags,
+            config_commands,
+            config_keys: crate::config::Config::keys(),
+        }
+    }
+
+    fn candidates(&self, line: &str) -> (usize, Vec<String>) {
+        let Some(rest) = line.strip_prefix('/') else {
+            return (0, vec![]);
+        };
+        let start = line.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        let word = &line[start..];
+        if start == 0 {
+            let found = self
+                .commands
+                .iter()
+                .filter(|c| c.starts_with(rest))
+                .map(|c| format!("/{c}"))
+                .collect();
+            return (0, found);
+        }
+        let before: Vec<_> = line[1..start].split_whitespace().collect();
+        let pick = |options: &[String]| -> Vec<String> {
+            options
+                .iter()
+                .filter(|o| o.starts_with(word))
+                .cloned()
+                .collect()
+        };
+        let found = if word.starts_with('-') {
+            let key = if before.first() == Some(&"config") && before.len() > 1 {
+                format!("config {}", before[1])
+            } else {
+                before.first().copied().unwrap_or_default().to_owned()
+            };
+            self.flags
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, f)| pick(f))
+                .unwrap_or_default()
+        } else {
+            match before.as_slice() {
+                ["config"] => pick(&self.config_commands),
+                ["config", "get" | "set" | "unset" | "reset"] => pick(&self.config_keys),
+                ["help"] => pick(&self.commands),
+                _ => vec![],
+            }
+        };
+        (start, found)
+    }
+}
+impl Completer for ReplHelper {
+    type Candidate = Pair;
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let (start, found) = self.candidates(&line[..pos]);
+        Ok((
+            start,
+            found
+                .into_iter()
+                .map(|c| Pair {
+                    display: c.clone(),
+                    replacement: c,
+                })
+                .collect(),
+        ))
+    }
+}
+impl Hinter for ReplHelper {
+    type Hint = String;
+}
+impl Highlighter for ReplHelper {}
+impl Validator for ReplHelper {}
+impl Helper for ReplHelper {}
+
+pub fn run(mut ctx: Ctx) -> Result<()> {
+    let mut slot: Option<Session> = None;
+    let config = rustyline::Config::builder()
+        .max_history_size(500)?
+        .history_ignore_dups(true)?
+        .auto_add_history(false)
+        .build();
+    let mut editor: Editor<ReplHelper, DefaultHistory> = Editor::with_config(config)?;
+    editor.set_helper(Some(ReplHelper::new()));
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Esc, Modifiers::NONE),
+        Cmd::Kill(Movement::WholeLine),
+    );
+    let history = (!ctx.no_history).then(|| ctx.store.dir.join("history"));
+    if let Some(path) = &history {
+        // A missing or unreadable history file only means an empty history.
+        let _ = editor.load_history(path);
+    }
+    println!("东南大学讲座预约 · 交互模式        /help 查看命令");
+    if !storage::persistence_available() {
+        println!("当前平台仅在内存中保留账号和会话，退出后需重新登录。");
+    }
+    println!("{}    {KEYS}", status_line(&ctx, &slot));
+    let mut interrupted = false;
+    loop {
+        let line = match editor.readline(PROMPT) {
+            Ok(line) => line,
+            Err(rustyline::error::ReadlineError::Interrupted) => {
+                if interrupted {
+                    break;
+                }
+                interrupted = true;
+                println!("（再按一次 Ctrl+C 退出，或输入 /quit）");
+                continue;
+            }
+            Err(rustyline::error::ReadlineError::Eof) => break,
+            Err(e) => return Err(e.into()),
+        };
+        interrupted = false;
+        let flow = match classify(&line) {
+            Err(e) => {
+                report(&e);
+                continue;
+            }
+            Ok(Input::Menu) => {
+                interactive::run_menu(&mut ctx, &mut Terminal, &mut slot).map(|()| Flow::Continue)
+            }
+            Ok(Input::Help) => {
+                help();
+                continue;
+            }
+            Ok(Input::Quit) => Ok(Flow::Quit),
+            Ok(Input::Unknown(word, suggestion)) => {
+                match suggestion {
+                    Some(s) => println!("未知命令 /{word}，是否想输入 /{s}？"),
+                    None => println!("未知命令 /{word}，输入 /help 查看命令。"),
+                }
+                continue;
+            }
+            Ok(Input::NotCommand(suggestion)) => {
+                match suggestion {
+                    Some(s) => println!("命令以 / 开头，是否想输入 /{s}？"),
+                    None => println!("命令以 / 开头；回车打开菜单，? 查看帮助。"),
+                }
+                continue;
+            }
+            Ok(Input::Command(words)) => {
+                // Only recognised commands enter history, never free text.
+                let _ = editor.add_history_entry(line.trim());
+                dispatch(&mut ctx, &mut slot, words)
+            }
+        };
+        match flow {
+            Ok(Flow::Quit) => break,
+            Ok(Flow::Continue) => {}
+            Err(e) => report(&e),
+        }
+        if let Some(session) = &slot {
+            let _ = session.client.save_session();
+        }
+    }
+    if let Some(path) = &history
+        && let Err(e) = editor.save_history(path)
+    {
+        eprintln!("命令历史保存失败：{e}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_respect_quotes() {
+        assert_eq!(
+            split_words(r#"list --title "【线上】 示例" --campus '九龙湖 校区'"#).unwrap(),
+            [
+                "list",
+                "--title",
+                "【线上】 示例",
+                "--campus",
+                "九龙湖 校区"
+            ]
+        );
+        assert_eq!(
+            split_words("list --title “甲 乙”").unwrap(),
+            ["list", "--title", "甲 乙"]
+        );
+        assert_eq!(split_words(r#"set k """#).unwrap(), ["set", "k", ""]);
+        assert!(split_words(r#"list --title "open"#).is_err());
+    }
+
+    #[test]
+    fn input_is_classified_with_suggestions() {
+        assert_eq!(classify("  ").unwrap(), Input::Menu);
+        assert_eq!(classify("?").unwrap(), Input::Help);
+        assert_eq!(classify("exit").unwrap(), Input::Quit);
+        assert_eq!(
+            classify("/list --json").unwrap(),
+            Input::Command(vec!["list".into(), "--json".into()])
+        );
+        assert_eq!(
+            classify("/exit").unwrap(),
+            Input::Command(vec!["exit".into()])
+        );
+        assert_eq!(
+            classify("/lst").unwrap(),
+            Input::Unknown("lst".into(), Some("list".into()))
+        );
+        assert_eq!(
+            classify("/zzzzzz").unwrap(),
+            Input::Unknown("zzzzzz".into(), None)
+        );
+        assert_eq!(
+            classify("list").unwrap(),
+            Input::NotCommand(Some("list".into()))
+        );
+        assert_eq!(classify("hunter2").unwrap(), Input::NotCommand(None));
+    }
+
+    #[test]
+    fn repl_commands_parse_with_shared_arguments() {
+        let line = Line::try_parse_from(["list", "--candidates", "--title", "甲"]).unwrap();
+        assert!(matches!(line.command, ReplCommand::List(ref a) if a.candidates));
+        let line = Line::try_parse_from(["config", "set", "filter.buffer_minutes", "15"]).unwrap();
+        assert!(matches!(
+            line.command,
+            ReplCommand::Config {
+                command: Some(ConfigCommand::Set { .. })
+            }
+        ));
+        assert!(matches!(
+            Line::try_parse_from(["config"]).unwrap().command,
+            ReplCommand::Config { command: None }
+        ));
+        assert!(Line::try_parse_from(["list", "--buffer-minutes", "9999"]).is_err());
+        Line::command().debug_assert();
+    }
+
+    #[test]
+    fn completion_covers_commands_flags_and_keys() {
+        let h = ReplHelper::new();
+        assert_eq!(h.candidates("/li"), (0, vec!["/list".into()]));
+        let (start, found) = h.candidates("/list --cand");
+        assert_eq!(start, 6);
+        assert_eq!(found, ["--candidates"]);
+        let (_, found) = h.candidates("/config set filter.buf");
+        assert_eq!(found, ["filter.buffer_minutes"]);
+        let (_, found) = h.candidates("/config se");
+        assert_eq!(found, ["set"]);
+        let (_, found) = h.candidates("/config set filter.titles --pu");
+        assert_eq!(found, ["--push"]);
+        assert!(h.candidates("plain text").1.is_empty());
+    }
+}

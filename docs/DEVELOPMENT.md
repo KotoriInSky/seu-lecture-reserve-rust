@@ -32,8 +32,10 @@ cargo run --locked --example check_connection
 | `src/main.rs` | 入口，调用 `cli::main` 并返回退出码 |
 | `src/cli/mod.rs` | clap 参数定义、全局上下文与分发 |
 | `src/cli/commands.rs` | `login`/`logout`/`list`/`config` 子命令 |
-| `src/cli/interactive.rs` | 交互菜单与预约批次入口 |
-| `src/cli/session.rs` | 凭据、会话与一次性重新认证 |
+| `src/cli/repl.rs` | `seu ▸` 提示符、`/` 命令解析、历史与补全（rustyline） |
+| `src/cli/prompt.rs` | `Prompt` 抽象：`Esc`/`Ctrl+C` → `Step::Back`；测试用脚本化实现 |
+| `src/cli/interactive.rs` | 菜单、偏好/OCR 编辑、讲座多选与预约批次入口 |
+| `src/cli/session.rs` | 凭据、会话与每条命令一次的重新认证；REPL 中跨命令复用 |
 | `src/cli/output.rs`、`src/cli/exit.rs` | JSON 输出、错误分类与退出码 |
 | `src/auth.rs` | 统一认证和 Cookie 会话 |
 | `src/api.rs` | 业务请求及响应解析 |

@@ -3,6 +3,8 @@ mod commands;
 pub mod exit;
 mod interactive;
 pub mod output;
+mod prompt;
+mod repl;
 mod session;
 
 use crate::config::{Config, Loaded, Store};
@@ -47,6 +49,9 @@ pub struct Cli {
     /// 禁止交互提示；需要输入或确认时直接报错
     #[arg(long, global = true)]
     pub no_input: bool,
+    /// 交互模式不读写命令历史
+    #[arg(long, global = true, env = "SEU_NO_HISTORY")]
+    pub no_history: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -140,7 +145,7 @@ impl FilterArgs {
     }
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct ListArgs {
     #[command(flatten)]
     pub filter: FilterArgs,
@@ -223,6 +228,7 @@ pub struct Ctx {
     pub json: bool,
     pub quiet: bool,
     pub no_input: bool,
+    pub no_history: bool,
 }
 impl Ctx {
     /// Progress for humans: stdout normally, stderr under `--json`, none under `-q`.
@@ -281,6 +287,11 @@ fn execute(cli: Cli) -> Result<()> {
     let no_input = cli.no_input || cli.json;
     let store = Store::resolve(cli.data_dir, cli.config)?;
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if cli.command.is_none() && cli.json {
+        return Err(CliError::new(ErrorKind::Usage, "交互模式不支持 --json")
+            .hint("与子命令一起使用，例如 seu-lecture-reserve list --json")
+            .into());
+    }
     if cli.command.is_none() && !tty {
         return Err(CliError::new(
             ErrorKind::Usage,
@@ -313,12 +324,14 @@ fn execute(cli: Cli) -> Result<()> {
         json: cli.json,
         quiet: cli.quiet,
         no_input,
+        no_history: cli.no_history,
     };
     for notice in &loaded.notices {
         eprintln!("{notice}");
     }
+    let mut slot = None;
     match cli.command {
-        None => interactive::run(ctx),
+        None => repl::run(ctx),
         Some(Command::Version) => {
             if ctx.json {
                 output::print_json(&serde_json::json!({"version": env!("CARGO_PKG_VERSION")}))
@@ -327,10 +340,10 @@ fn execute(cli: Cli) -> Result<()> {
                 Ok(())
             }
         }
-        Some(Command::Login(args)) => commands::login(&ctx, &args),
-        Some(Command::Logout { all }) => commands::logout(&ctx, all),
-        Some(Command::List(args)) => commands::list(ctx, &args),
-        Some(Command::Config(cmd)) => commands::config(ctx, cmd),
+        Some(Command::Login(args)) => commands::login(&ctx, &args, &mut slot),
+        Some(Command::Logout { all }) => commands::logout(&ctx, all, &mut slot),
+        Some(Command::List(args)) => commands::list(&ctx, &args, &mut slot),
+        Some(Command::Config(cmd)) => commands::config(&ctx, cmd),
     }
 }
 

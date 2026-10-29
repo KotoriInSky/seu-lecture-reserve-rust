@@ -59,7 +59,7 @@ pub fn read_stdin_credentials() -> Result<Credentials> {
 }
 
 /// Client backed by the saved session; an unreadable session is set aside.
-pub fn open_client(ctx: &Ctx, proxy: bool) -> Result<SchoolClient> {
+fn open_client(ctx: &Ctx, proxy: bool) -> Result<SchoolClient> {
     let session = ctx.store.session_path();
     match SchoolClient::new(session.clone(), proxy) {
         Ok(client) => Ok(client),
@@ -72,48 +72,70 @@ pub fn open_client(ctx: &Ctx, proxy: bool) -> Result<SchoolClient> {
     }
 }
 
-/// A logged-in client that re-authenticates at most once per run.
-pub struct Session<'a> {
-    pub ctx: &'a Ctx,
+/// A logged-in client that re-authenticates at most once per command.
+/// The REPL keeps one alive across commands; one-shot commands create their own.
+pub struct Session {
     pub client: SchoolClient,
+    pub proxy: bool,
     credentials: Option<Credentials>,
     renewed: bool,
+    /// At least one authenticated read succeeded.
+    pub verified: bool,
 }
-impl<'a> Session<'a> {
-    pub fn new(ctx: &'a Ctx, client: SchoolClient, credentials: Option<Credentials>) -> Self {
+impl Session {
+    pub fn open(ctx: &Ctx, proxy: bool) -> Result<Self> {
+        Ok(Self::with_client(open_client(ctx, proxy)?, proxy, None))
+    }
+    /// Memory-only cookies, never written to disk.
+    pub fn ephemeral(proxy: bool, credentials: Credentials) -> Result<Self> {
+        Ok(Self::with_client(
+            SchoolClient::new_ephemeral(proxy)?,
+            proxy,
+            Some(credentials),
+        ))
+    }
+    fn with_client(client: SchoolClient, proxy: bool, credentials: Option<Credentials>) -> Self {
         Self {
-            ctx,
             client,
+            proxy,
             credentials,
             renewed: false,
+            verified: false,
         }
     }
+    /// Start a new command: the single re-authentication budget is per command.
+    pub fn begin(&mut self) {
+        self.renewed = false;
+    }
     /// Credentials are only requested when the saved session is not enough.
-    pub fn credentials(&mut self) -> Result<&Credentials> {
+    pub fn credentials(&mut self, ctx: &Ctx) -> Result<&Credentials> {
         if self.credentials.is_none() {
-            self.credentials = Some(credentials(self.ctx, false)?);
+            self.credentials = Some(credentials(ctx, false)?);
         }
         Ok(self.credentials.as_ref().unwrap())
     }
     pub fn renewed(&self) -> bool {
         self.renewed
     }
-    pub fn login(&mut self) -> Result<()> {
-        let ctx = self.ctx;
-        let credentials = self.credentials()?.clone();
+    pub fn login(&mut self, ctx: &Ctx) -> Result<()> {
+        let credentials = self.credentials(ctx)?.clone();
         self.client.clear_session()?;
         self.client
             .login(&credentials, || sms(ctx))
             .map_err(auth_failure)
     }
-    pub fn read<T>(&mut self, read: impl Fn(&SchoolClient) -> Result<T>) -> Result<T> {
-        match read(&self.client) {
+    pub fn read<T>(&mut self, ctx: &Ctx, read: impl Fn(&SchoolClient) -> Result<T>) -> Result<T> {
+        let result = match read(&self.client) {
             Err(error) if !self.renewed && error.downcast_ref::<SessionExpired>().is_some() => {
                 self.renewed = true;
-                self.login()?;
+                self.login(ctx)?;
                 read(&self.client)
             }
             result => result,
+        };
+        if result.is_ok() {
+            self.verified = true;
         }
+        result
     }
 }
