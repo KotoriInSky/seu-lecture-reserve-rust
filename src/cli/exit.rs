@@ -91,8 +91,8 @@ pub fn auth_failure(error: anyhow::Error) -> anyhow::Error {
     if is_network(&error) || classify(&error) != ErrorKind::Usage {
         return error;
     }
-    let message = format!("{error:#}");
-    error.context(CliError::new(ErrorKind::Auth, message))
+    // The cause is printed after this context, so keep the label short.
+    error.context(CliError::new(ErrorKind::Auth, "登录失败"))
 }
 
 pub fn hint_for(error: &anyhow::Error, kind: ErrorKind) -> Option<String> {

@@ -361,8 +361,9 @@ impl SchoolClient {
                         .context("回跳地址为空")?
                         .1
                         .into_owned();
+                    // The redirect returns to the `service`: ehall, or the VPN gateway.
                     ensure!(
-                        school_url(&url::Url::parse(&decoded)?),
+                        login_chain_url(&url::Url::parse(&decoded)?),
                         "认证回跳地址不属于学校"
                     );
                     let landed = self.follow_login_chain(url::Url::parse(&format!(
