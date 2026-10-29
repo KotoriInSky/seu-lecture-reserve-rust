@@ -1,18 +1,20 @@
 use super::Ctx;
 use super::exit::{CliError, ErrorKind, auth_failure};
+use super::prompt::line;
 use crate::{
     auth::{SchoolClient, SessionExpired},
     config::Credentials,
     storage,
 };
 use anyhow::{Context, Result, ensure};
-use inquire::{Password, Text};
 
 pub fn sms(ctx: &Ctx) -> Result<String> {
     ctx.require_input("短信二次认证")?;
-    Ok(Password::new("学校已发送短信验证码，请输入：")
-        .without_confirmation()
-        .prompt()?)
+    line(
+        "学校已发送短信验证码，请输入：",
+        "手机收到的 6 位数字",
+        true,
+    )
 }
 
 /// Saved DPAPI credentials, or a terminal prompt (saved again on Windows).
@@ -30,10 +32,10 @@ pub fn credentials(ctx: &Ctx, replace: bool) -> Result<Credentials> {
             .hint("在终端运行 seu-lecture-reserve login，或使用 login --credentials-stdin")
             .into());
     }
-    let card_number = Text::new("一卡通号：").prompt()?.trim().to_owned();
-    let password = Password::new("统一认证密码：")
-        .without_confirmation()
-        .prompt()?;
+    let card_number = line("一卡通号：", "2201xxxxx（与统一认证账号相同）", false)?
+        .trim()
+        .to_owned();
+    let password = line("统一认证密码：", "", true)?;
     ensure!(
         !card_number.is_empty() && !password.is_empty(),
         "账号和密码不能为空"

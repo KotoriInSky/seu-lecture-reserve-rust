@@ -14,6 +14,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use std::io::{self, Write};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -254,12 +255,16 @@ impl State {
 /// Text of one screen row plus how to paint it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
+    /// Question shown above a panel.
+    Title(String),
     Border(String),
     /// `prefix` is the box edge and prompt, `text` the visible input.
     Input {
         prefix: String,
         text: String,
         suffix: String,
+        /// `text` is an example placeholder, painted dim.
+        ghost: bool,
     },
     Popup {
         text: String,
@@ -271,11 +276,12 @@ impl Row {
     #[cfg(test)]
     pub fn plain(&self) -> String {
         match self {
-            Row::Border(s) | Row::Footer(s) => s.clone(),
+            Row::Title(s) | Row::Border(s) | Row::Footer(s) => s.clone(),
             Row::Input {
                 prefix,
                 text,
                 suffix,
+                ..
             } => format!("{prefix}{text}{suffix}"),
             Row::Popup { text, .. } => text.clone(),
         }
@@ -346,6 +352,7 @@ pub fn layout(state: &State, assist: &dyn Assist, status: &str, cols: usize) -> 
             prefix: format!("│ {PROMPT_MARK}"),
             text: pad(&visible, field),
             suffix: " │".into(),
+            ghost: false,
         },
         Row::Border(format!("╰{}╯", "─".repeat(w - 2))),
     ];
@@ -424,6 +431,7 @@ pub fn restore_terminal() {
     if REGION_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[r");
+        let _ = crossterm::execute!(out, cursor::Show);
         let _ = out.flush();
     }
 }
@@ -438,30 +446,46 @@ pub fn scroll_needed(rows: u16, reserved: u16, need: u16, content_row: u16) -> u
     (content_row + 1).saturating_sub(region_end)
 }
 
-/// The prompt block pinned to the bottom rows. Everything above is a
-/// terminal scroll region (DECSTBM), so command output scrolls there while
-/// the box and footer stay put.
-pub struct Editor {
-    pub state: State,
-    pub color: bool,
-    /// Bottom rows currently reserved for the block.
+/// The bottom rows owned by the prompt. Everything above is a terminal
+/// scroll region (DECSTBM): output scrolls there while the block stays put.
+/// Shared so menus and questions can use the same area as the input box.
+struct Screen {
+    active: bool,
+    color: bool,
+    /// Bottom rows currently reserved.
     reserved: u16,
     /// Where the next line of normal output goes (column, row).
     content: (u16, u16),
+    status: String,
 }
-impl Editor {
-    pub fn new(history: Vec<String>, color: bool) -> Self {
-        Self {
-            state: State {
-                history,
-                ..State::default()
-            },
-            color,
-            reserved: 0,
-            content: (0, 0),
-        }
-    }
+static SCREEN: Mutex<Screen> = Mutex::new(Screen {
+    active: false,
+    color: false,
+    reserved: 0,
+    content: (0, 0),
+    status: String::new(),
+});
 
+fn screen() -> std::sync::MutexGuard<'static, Screen> {
+    SCREEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// True while the REPL owns the bottom of the screen; prompts then render
+/// there instead of inline.
+pub fn active() -> bool {
+    screen().active
+}
+
+/// Status text shown at the right of every footer.
+pub fn set_status(status: &str) {
+    screen().status = status.to_owned();
+}
+
+fn cols() -> usize {
+    terminal::size().map(|(c, _)| c as usize).unwrap_or(80)
+}
+
+impl Screen {
     fn dim(&self, out: &mut impl Write, s: &str) -> io::Result<()> {
         if self.color {
             queue!(
@@ -475,41 +499,51 @@ impl Editor {
         }
     }
 
+    fn accent(&self, out: &mut impl Write, s: &str, bold: bool) -> io::Result<()> {
+        if !self.color {
+            return queue!(out, Print(s));
+        }
+        queue!(out, SetForegroundColor(Color::Cyan))?;
+        if bold {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        queue!(out, Print(s), SetAttribute(Attribute::Reset), ResetColor)
+    }
+
     fn paint(&self, out: &mut impl Write, row: &Row) -> io::Result<()> {
         match row {
+            Row::Title(s) => {
+                if self.color {
+                    queue!(
+                        out,
+                        SetAttribute(Attribute::Bold),
+                        Print(s),
+                        SetAttribute(Attribute::Reset)
+                    )
+                } else {
+                    queue!(out, Print(s))
+                }
+            }
             Row::Border(s) | Row::Footer(s) => self.dim(out, s),
             Row::Input {
                 prefix,
                 text,
                 suffix,
+                ghost,
             } => {
                 let (edge, mark) = prefix.split_at(prefix.len() - PROMPT_MARK.len());
                 self.dim(out, edge)?;
-                if self.color {
-                    queue!(
-                        out,
-                        SetForegroundColor(Color::Cyan),
-                        Print(mark),
-                        ResetColor
-                    )?;
+                self.accent(out, mark, false)?;
+                if *ghost {
+                    self.dim(out, text)?;
                 } else {
-                    queue!(out, Print(mark))?;
+                    queue!(out, Print(text))?;
                 }
-                queue!(out, Print(text))?;
                 self.dim(out, suffix)
             }
             Row::Popup { text, selected } => {
-                if *selected && self.color {
-                    queue!(
-                        out,
-                        SetForegroundColor(Color::Cyan),
-                        SetAttribute(Attribute::Bold),
-                        Print(text),
-                        SetAttribute(Attribute::Reset),
-                        ResetColor
-                    )
-                } else if *selected {
-                    queue!(out, Print(text))
+                if *selected {
+                    self.accent(out, text, true)
                 } else {
                     self.dim(out, text)
                 }
@@ -544,7 +578,10 @@ impl Editor {
         Ok(())
     }
 
-    fn render(&mut self, frame: &Frame, cursor_in_box: bool) -> io::Result<()> {
+    /// Draw `frame` in the bottom rows. With `cursor_in_block` the visible
+    /// cursor sits in the block; otherwise it is hidden and parked where
+    /// output continues, so the user only ever sees it at the bottom.
+    fn render(&mut self, frame: &Frame, cursor_in_block: bool) -> io::Result<()> {
         let (_, rows) = terminal::size().unwrap_or((80, 24));
         let mut out = io::stdout().lock();
         self.reserve(&mut out, frame.rows.len() as u16, rows)?;
@@ -553,65 +590,82 @@ impl Editor {
             queue!(out, cursor::MoveTo(0, top + i as u16))?;
             self.paint(&mut out, row)?;
         }
-        if cursor_in_box {
+        if cursor_in_block {
             queue!(
                 out,
-                cursor::MoveTo(frame.cursor.1 as u16, top + frame.cursor.0 as u16)
+                cursor::MoveTo(frame.cursor.1 as u16, top + frame.cursor.0 as u16),
+                cursor::Show
             )?;
         } else {
-            queue!(out, cursor::MoveTo(self.content.0, self.content.1))?;
+            queue!(
+                out,
+                cursor::Hide,
+                cursor::MoveTo(self.content.0, self.content.1)
+            )?;
         }
         out.flush()
     }
 
-    fn draw(&mut self, assist: &dyn Assist, status: &str) -> io::Result<()> {
-        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
-        let frame = layout(&self.state, assist, status, cols);
-        self.render(&frame, true)
+    /// Output may have moved the (hidden) cursor since the last draw.
+    fn sync_content(&mut self) {
+        if let Ok(pos) = cursor::position() {
+            self.content = if pos.0 == 0 { pos } else { (0, pos.1 + 1) };
+        }
     }
 
-    /// Leave the box idle at the bottom, write `echo` into the content area
-    /// and park the cursor there for the command's output.
-    fn finish(&mut self, echo: Option<&str>, status: &str, busy: bool) -> io::Result<()> {
+    /// Write one line into the content area and remember where output continues.
+    fn echo(&mut self, mark: &str, line: &str) -> io::Result<()> {
         {
             let mut out = io::stdout().lock();
             queue!(out, cursor::MoveTo(self.content.0, self.content.1))?;
-            if let Some(line) = echo {
-                if self.color {
-                    queue!(
-                        out,
-                        SetForegroundColor(Color::Cyan),
-                        Print(PROMPT_MARK),
-                        ResetColor
-                    )?;
-                } else {
-                    queue!(out, Print(PROMPT_MARK))?;
-                }
-                queue!(out, Print(line), Print("\r\n"))?;
-            }
+            self.accent(&mut out, mark, false)?;
+            queue!(out, Print(line), Print("\r\n"))?;
             out.flush()?;
         }
         if let Ok(pos) = cursor::position() {
             self.content = pos;
         }
-        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
-        let idle = State::default();
-        let footer = if busy {
-            "执行中 · 输出在上方滚动"
-        } else {
-            ""
-        };
-        let frame = layout(&idle, &Fixed(footer), status, cols);
+        Ok(())
+    }
+
+    /// The empty input box with a footer, shown while nothing is being asked.
+    fn idle(&mut self, footer: &'static str) -> io::Result<()> {
+        let status = self.status.clone();
+        let frame = layout(&State::default(), &Fixed(footer), &status, cols());
         self.render(&frame, false)
+    }
+}
+
+/// The REPL input box pinned to the bottom of the screen.
+pub struct Editor {
+    pub state: State,
+}
+impl Editor {
+    pub fn new(history: Vec<String>, color: bool) -> Self {
+        let mut s = screen();
+        s.active = true;
+        s.color = color;
+        Self {
+            state: State {
+                history,
+                ..State::default()
+            },
+        }
+    }
+
+    fn draw(&self, s: &mut Screen, assist: &dyn Assist) -> io::Result<()> {
+        let status = s.status.clone();
+        let frame = layout(&self.state, assist, &status, cols());
+        s.render(&frame, true)
     }
 
     pub fn read_line(&mut self, assist: &dyn Assist, status: &str) -> io::Result<ReadResult> {
         self.state.reset();
-        if let Ok(pos) = cursor::position() {
-            self.content = if pos.0 == 0 { pos } else { (0, pos.1 + 1) };
-        }
+        let mut s = screen();
+        s.status = status.to_owned();
+        s.sync_content();
         let _raw = RawGuard::enter()?;
-        self.draw(assist, status)?;
+        self.draw(&mut s, assist)?;
         loop {
             let action = match event::read()? {
                 Event::Key(key) => self.state.handle(key, assist),
@@ -621,29 +675,30 @@ impl Editor {
                 }
                 Event::Resize(..) => {
                     // Start over on the new size: whole-screen region, then reserve again.
-                    self.reserved = 0;
+                    s.reserved = 0;
                     write!(io::stdout(), "\x1b[r")?;
                     Action::Continue
                 }
                 _ => continue,
             };
             match action {
-                Action::Continue => self.draw(assist, status)?,
+                Action::Continue => self.draw(&mut s, assist)?,
                 Action::ClearScreen => {
                     crossterm::execute!(io::stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                    self.content = (0, 0);
-                    self.draw(assist, status)?;
+                    s.content = (0, 0);
+                    self.draw(&mut s, assist)?;
                 }
                 Action::Submit(line) => {
-                    self.finish(Some(&line), status, true)?;
+                    s.echo(PROMPT_MARK, &line)?;
+                    s.idle("执行中 · 输出在上方滚动")?;
                     return Ok(ReadResult::Line(line));
                 }
                 Action::Interrupt => {
-                    self.finish(None, status, false)?;
+                    s.idle("")?;
                     return Ok(ReadResult::Interrupted);
                 }
                 Action::Eof => {
-                    self.finish(None, status, false)?;
+                    s.idle("")?;
                     return Ok(ReadResult::Eof);
                 }
             }
@@ -652,17 +707,22 @@ impl Editor {
 
     /// Remove the block and restore normal scrolling.
     pub fn close(&mut self) {
+        let mut s = screen();
+        if !s.active {
+            return;
+        }
+        s.active = false;
         restore_terminal();
-        if self.reserved > 0 {
+        if s.reserved > 0 {
             let (_, rows) = terminal::size().unwrap_or((80, 24));
-            let mut out = io::stdout();
             let _ = crossterm::execute!(
-                out,
-                cursor::MoveTo(0, rows - self.reserved),
+                io::stdout(),
+                cursor::MoveTo(0, rows - s.reserved),
                 Clear(ClearType::FromCursorDown),
-                cursor::MoveTo(self.content.0, self.content.1)
+                cursor::MoveTo(s.content.0, s.content.1),
+                cursor::Show
             );
-            self.reserved = 0;
+            s.reserved = 0;
         }
     }
 }
@@ -672,7 +732,7 @@ impl Drop for Editor {
     }
 }
 
-/// Footer-only assist for the idle block shown while a command runs.
+/// Footer-only assist for blocks that offer no suggestions.
 struct Fixed(&'static str);
 impl Assist for Fixed {
     fn suggest(&self, before: &str) -> (usize, Vec<Suggestion>) {
@@ -680,6 +740,358 @@ impl Assist for Fixed {
     }
     fn footer(&self, _: &str) -> String {
         self.0.into()
+    }
+}
+
+/// Outcome of one key in a question panel.
+pub enum Answer<T> {
+    Pending,
+    Done(T),
+    Back,
+}
+
+/// A question asked in the bottom area: menus, text, yes/no.
+pub trait Panel {
+    type Out;
+    fn frame(&self, status: &str, cols: usize) -> Frame;
+    fn key(&mut self, key: KeyEvent) -> Answer<Self::Out>;
+    /// Line left in the output area after answering.
+    fn echo(&self, out: &Self::Out) -> String;
+    /// The cursor shows only where text is typed.
+    fn shows_cursor(&self) -> bool {
+        false
+    }
+}
+
+/// Ask `panel` in the bottom area. `None` means Esc / Ctrl+C (go back).
+pub fn ask<P: Panel>(panel: &mut P) -> io::Result<Option<P::Out>> {
+    let mut s = screen();
+    s.sync_content();
+    let _raw = RawGuard::enter()?;
+    loop {
+        let status = s.status.clone();
+        let frame = panel.frame(&status, cols());
+        s.render(&frame, panel.shows_cursor())?;
+        let key = match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            Event::Resize(..) => {
+                s.reserved = 0;
+                write!(io::stdout(), "\x1b[r")?;
+                continue;
+            }
+            _ => continue,
+        };
+        match panel.key(key) {
+            Answer::Pending => {}
+            Answer::Done(out) => {
+                let line = panel.echo(&out);
+                s.echo("✔ ", &line)?;
+                s.idle("执行中 · 输出在上方滚动")?;
+                return Ok(Some(out));
+            }
+            Answer::Back => {
+                s.idle("执行中 · 输出在上方滚动")?;
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn is_back(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Esc
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+fn footer_row(left: &str, status: &str, w: usize) -> Vec<Row> {
+    let left = format!("  {left}");
+    if width(&left) + width(status) + 2 <= w {
+        let gap = " ".repeat(w - width(&left) - width(status));
+        vec![Row::Footer(format!("{left}{gap}{status}"))]
+    } else if status.is_empty() {
+        vec![Row::Footer(truncate(&left, w))]
+    } else {
+        vec![
+            Row::Footer(truncate(&left, w)),
+            Row::Footer(truncate(&format!("  {status}"), w)),
+        ]
+    }
+}
+
+const LIST_ROWS: usize = 8;
+
+/// Rows for a scrolling list with the highlighted entry kept in view.
+fn list_rows(labels: &[String], selected: usize, w: usize) -> Vec<Row> {
+    let first = selected.saturating_sub(LIST_ROWS - 1);
+    let mut rows: Vec<Row> = labels
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(LIST_ROWS)
+        .map(|(i, label)| Row::Popup {
+            text: truncate(
+                &format!("  {} {label}", if i == selected { "›" } else { " " }),
+                w,
+            ),
+            selected: i == selected,
+        })
+        .collect();
+    if labels.len() > LIST_ROWS {
+        rows.push(Row::Footer(format!(
+            "    （第 {}/{} 项）",
+            selected + 1,
+            labels.len()
+        )));
+    }
+    rows
+}
+
+pub struct SelectPanel {
+    pub message: String,
+    pub options: Vec<String>,
+    pub selected: usize,
+}
+impl Panel for SelectPanel {
+    type Out = usize;
+    fn frame(&self, status: &str, cols: usize) -> Frame {
+        let w = cols.saturating_sub(1).max(20);
+        let mut rows = vec![Row::Title(truncate(&format!("? {}", self.message), w))];
+        rows.extend(list_rows(&self.options, self.selected, w));
+        rows.extend(footer_row(
+            "↑↓ 移动 · 回车 确认 · Esc 返回上一级",
+            status,
+            w,
+        ));
+        Frame {
+            rows,
+            cursor: (0, 0),
+        }
+    }
+    fn key(&mut self, key: KeyEvent) -> Answer<usize> {
+        let n = self.options.len().max(1);
+        match key.code {
+            _ if is_back(&key) => Answer::Back,
+            KeyCode::Up => {
+                self.selected = (self.selected + n - 1) % n;
+                Answer::Pending
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.selected = (self.selected + 1) % n;
+                Answer::Pending
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+                Answer::Pending
+            }
+            KeyCode::End => {
+                self.selected = n - 1;
+                Answer::Pending
+            }
+            KeyCode::Enter if !self.options.is_empty() => Answer::Done(self.selected),
+            _ => Answer::Pending,
+        }
+    }
+    fn echo(&self, out: &usize) -> String {
+        format!("{} {}", self.message, self.options[*out])
+    }
+}
+
+pub struct MultiPanel {
+    pub message: String,
+    pub options: Vec<String>,
+    pub checked: Vec<bool>,
+    pub selected: usize,
+}
+impl MultiPanel {
+    pub fn new(message: &str, options: &[String], defaults: &[usize]) -> Self {
+        Self {
+            message: message.to_owned(),
+            options: options.to_vec(),
+            checked: (0..options.len()).map(|i| defaults.contains(&i)).collect(),
+            selected: 0,
+        }
+    }
+}
+impl Panel for MultiPanel {
+    type Out = Vec<usize>;
+    fn frame(&self, status: &str, cols: usize) -> Frame {
+        let w = cols.saturating_sub(1).max(20);
+        let count = self.checked.iter().filter(|c| **c).count();
+        let mut rows = vec![Row::Title(truncate(
+            &format!("? {}（已选 {count} 项）", self.message),
+            w,
+        ))];
+        let labels: Vec<_> = self
+            .options
+            .iter()
+            .zip(&self.checked)
+            .map(|(o, c)| format!("[{}] {o}", if *c { "x" } else { " " }))
+            .collect();
+        rows.extend(list_rows(&labels, self.selected, w));
+        rows.extend(footer_row(
+            "↑↓ 移动 · 空格 勾选 · a 全选/全不选 · 回车 继续 · Esc 返回",
+            status,
+            w,
+        ));
+        Frame {
+            rows,
+            cursor: (0, 0),
+        }
+    }
+    fn key(&mut self, key: KeyEvent) -> Answer<Vec<usize>> {
+        let n = self.options.len().max(1);
+        match key.code {
+            _ if is_back(&key) => return Answer::Back,
+            KeyCode::Up => self.selected = (self.selected + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => self.selected = (self.selected + 1) % n,
+            KeyCode::Char(' ') if !self.checked.is_empty() => {
+                self.checked[self.selected] = !self.checked[self.selected]
+            }
+            KeyCode::Char('a') => {
+                let all = self.checked.iter().all(|c| *c);
+                self.checked.iter_mut().for_each(|c| *c = !all);
+            }
+            KeyCode::Enter => {
+                return Answer::Done(
+                    self.checked
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| **c)
+                        .map(|(i, _)| i)
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+        Answer::Pending
+    }
+    fn echo(&self, out: &Vec<usize>) -> String {
+        format!("{} 已选 {} 项", self.message, out.len())
+    }
+}
+
+pub struct ConfirmPanel {
+    pub message: String,
+    pub yes: bool,
+}
+impl Panel for ConfirmPanel {
+    type Out = bool;
+    fn frame(&self, status: &str, cols: usize) -> Frame {
+        let w = cols.saturating_sub(1).max(20);
+        let mut rows = vec![Row::Title(truncate(&format!("? {}", self.message), w))];
+        rows.extend(list_rows(
+            &["是".to_owned(), "否".to_owned()],
+            usize::from(!self.yes),
+            w,
+        ));
+        rows.extend(footer_row(
+            "y 是 · n 否 · ↑↓ 切换 · 回车 确认 · Esc 返回",
+            status,
+            w,
+        ));
+        Frame {
+            rows,
+            cursor: (0, 0),
+        }
+    }
+    fn key(&mut self, key: KeyEvent) -> Answer<bool> {
+        match key.code {
+            _ if is_back(&key) => Answer::Back,
+            KeyCode::Char('y' | 'Y') => Answer::Done(true),
+            KeyCode::Char('n' | 'N') => Answer::Done(false),
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                self.yes = !self.yes;
+                Answer::Pending
+            }
+            KeyCode::Enter => Answer::Done(self.yes),
+            _ => Answer::Pending,
+        }
+    }
+    fn echo(&self, out: &bool) -> String {
+        format!("{} {}", self.message, if *out { "是" } else { "否" })
+    }
+}
+
+pub struct TextPanel {
+    pub message: String,
+    pub example: String,
+    pub secret: bool,
+    pub state: State,
+}
+impl TextPanel {
+    pub fn new(message: &str, initial: &str, example: &str, secret: bool) -> Self {
+        let mut state = State::default();
+        state.insert(initial);
+        Self {
+            message: message.to_owned(),
+            example: example.to_owned(),
+            secret,
+            state,
+        }
+    }
+}
+impl Panel for TextPanel {
+    type Out = String;
+    fn frame(&self, status: &str, cols: usize) -> Frame {
+        let w = cols.saturating_sub(1).max(20);
+        // Reuse the input box layout, then mask or ghost its text.
+        let mut shown = State::default();
+        if self.secret {
+            shown.insert(&"•".repeat(self.state.chars.len()));
+        } else {
+            shown.insert(&self.state.text());
+        }
+        shown.cursor = self.state.cursor;
+        let mut frame = layout(&shown, &Fixed(""), "", cols);
+        frame.rows.pop(); // the layout's own footer
+        if self.state.chars.is_empty()
+            && !self.example.is_empty()
+            && let Some(Row::Input { text, ghost, .. }) = frame.rows.get_mut(1)
+        {
+            {
+                let field = width(text);
+                *text = pad(&truncate(&self.example, field), field);
+                *ghost = true;
+            }
+        }
+        frame
+            .rows
+            .insert(0, Row::Title(truncate(&format!("? {}", self.message), w)));
+        frame.cursor.0 += 1;
+        let keys = if self.example.is_empty() {
+            "回车 确认 · Esc 返回上一级".to_owned()
+        } else {
+            format!("例：{} · 回车 确认 · Esc 返回", self.example)
+        };
+        frame.rows.extend(footer_row(&keys, status, w));
+        frame
+    }
+    fn key(&mut self, key: KeyEvent) -> Answer<String> {
+        if key.kind == KeyEventKind::Release {
+            return Answer::Pending;
+        }
+        if is_back(&key) {
+            return Answer::Back;
+        }
+        if key.code == KeyCode::Enter {
+            return Answer::Done(self.state.text());
+        }
+        // History and suggestions do not apply to answers.
+        if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab) {
+            return Answer::Pending;
+        }
+        self.state.handle(key, &Fixed(""));
+        Answer::Pending
+    }
+    fn echo(&self, out: &String) -> String {
+        let shown = if self.secret {
+            "•".repeat(out.chars().count().min(8))
+        } else {
+            out.clone()
+        };
+        format!("{} {shown}", self.message)
+    }
+    fn shows_cursor(&self) -> bool {
+        true
     }
 }
 
@@ -854,6 +1266,77 @@ mod tests {
         let plain: Vec<_> = frame.rows.iter().map(Row::plain).collect();
         assert!(plain[plain.len() - 2].contains("回车 菜单"));
         assert!(plain.last().unwrap().contains("[OCR:就绪]"));
+    }
+
+    #[test]
+    fn select_panel_moves_wraps_and_backs_out() {
+        let mut p = SelectPanel {
+            message: "主菜单".into(),
+            options: vec!["甲".into(), "乙".into(), "丙".into()],
+            selected: 0,
+        };
+        p.key(key(KeyCode::Up));
+        assert_eq!(p.selected, 2);
+        assert!(matches!(p.key(key(KeyCode::Enter)), Answer::Done(2)));
+        assert!(matches!(p.key(key(KeyCode::Esc)), Answer::Back));
+        let frame = p.frame("[已登录]", 40);
+        let plain: Vec<_> = frame.rows.iter().map(Row::plain).collect();
+        assert!(plain[0].starts_with("? 主菜单"));
+        assert!(plain[3].contains("› 丙"));
+        assert!(plain.last().unwrap().contains("[已登录]") || plain.len() > 5);
+    }
+
+    #[test]
+    fn multi_panel_toggles_and_returns_checked() {
+        let mut p = MultiPanel::new("选择讲座", &["a".into(), "b".into(), "c".into()], &[2]);
+        p.key(key(KeyCode::Char(' ')));
+        let Answer::Done(v) = p.key(key(KeyCode::Enter)) else {
+            panic!("expected done");
+        };
+        assert_eq!(v, [0, 2]);
+        p.key(key(KeyCode::Char('a')));
+        assert!(p.checked.iter().all(|c| *c));
+        assert!(p.frame("", 50).rows[0].plain().contains("已选 3 项"));
+    }
+
+    #[test]
+    fn confirm_panel_keys() {
+        let mut p = ConfirmPanel {
+            message: "包括线上讲座？".into(),
+            yes: true,
+        };
+        assert!(matches!(
+            p.key(key(KeyCode::Char('n'))),
+            Answer::Done(false)
+        ));
+        p.key(key(KeyCode::Down));
+        assert!(matches!(p.key(key(KeyCode::Enter)), Answer::Done(false)));
+        assert!(matches!(p.key(ctrl('c')), Answer::Back));
+    }
+
+    #[test]
+    fn text_panel_shows_example_masks_secrets_and_keeps_spaces() {
+        let mut p = TextPanel::new("校区：", "", "九龙湖校区；四牌楼校区", false);
+        let plain: Vec<_> = p.frame("", 60).rows.iter().map(Row::plain).collect();
+        assert!(plain[0].starts_with("? 校区："));
+        assert!(plain[2].contains("九龙湖校区"));
+        assert!(plain.last().unwrap().contains("例：九龙湖校区"));
+        for c in " 九龙湖 ".chars() {
+            p.key(key(KeyCode::Char(c)));
+        }
+        let Answer::Done(v) = p.key(key(KeyCode::Enter)) else {
+            panic!("expected done");
+        };
+        assert_eq!(v, " 九龙湖 ");
+        let mut pw = TextPanel::new("密码：", "", "", true);
+        for c in "abc".chars() {
+            pw.key(key(KeyCode::Char(c)));
+        }
+        let frame = pw.frame("", 40);
+        assert!(frame.rows[2].plain().contains("•••"));
+        assert!(!frame.rows[2].plain().contains("abc"));
+        assert_eq!(pw.echo(&"abc".into()), "密码： •••");
+        assert_eq!(frame.cursor.0, 2);
     }
 
     #[test]

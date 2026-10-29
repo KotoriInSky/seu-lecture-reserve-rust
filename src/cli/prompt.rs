@@ -1,7 +1,8 @@
 //! Prompt abstraction: `Esc`/`Ctrl+C` become [`Step::Back`] instead of an error,
 //! so navigation can be tested without a terminal.
+use super::tui;
 use anyhow::Result;
-use inquire::{Confirm, InquireError, MultiSelect, Select, Text};
+use inquire::{Confirm, InquireError, MultiSelect, Password, Select, Text};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step<T> {
@@ -28,8 +29,43 @@ pub trait Prompt {
         options: &[String],
         defaults: &[usize],
     ) -> Result<Step<Vec<usize>>>;
-    fn text(&mut self, message: &str, initial: &str) -> Result<Step<String>>;
+    /// `example` is shown as a hint (and as a placeholder when empty).
+    fn text(&mut self, message: &str, initial: &str, example: &str) -> Result<Step<String>>;
     fn confirm(&mut self, message: &str, default: bool) -> Result<Step<bool>>;
+}
+
+fn panel<P: tui::Panel>(mut p: P) -> Result<Step<P::Out>> {
+    Ok(match tui::ask(&mut p)? {
+        Some(v) => Step::Next(v),
+        None => Step::Back,
+    })
+}
+
+/// One line of input outside a [`Prompt`] flow (account, password, SMS
+/// code). Going back cancels the command.
+pub fn line(message: &str, example: &str, secret: bool) -> Result<String> {
+    let answer = if tui::active() {
+        panel(tui::TextPanel::new(message, "", example, secret))?
+    } else if secret {
+        step(
+            Password::new(message)
+                .without_confirmation()
+                .with_help_message(HELP)
+                .prompt(),
+        )?
+    } else {
+        let help = format!("例：{example} · {HELP}");
+        step(
+            Text::new(message)
+                .with_placeholder(example)
+                .with_help_message(if example.is_empty() { HELP } else { &help })
+                .prompt(),
+        )?
+    };
+    match answer {
+        Step::Next(v) => Ok(v),
+        Step::Back => Err(InquireError::OperationCanceled.into()),
+    }
 }
 
 fn step<T>(result: Result<T, InquireError>) -> Result<Step<T>> {
@@ -45,6 +81,13 @@ const HELP: &str = "Esc 返回上一级";
 pub struct Terminal;
 impl Prompt for Terminal {
     fn select(&mut self, message: &str, options: &[String]) -> Result<Step<usize>> {
+        if tui::active() {
+            return panel(tui::SelectPanel {
+                message: message.to_owned(),
+                options: options.to_vec(),
+                selected: 0,
+            });
+        }
         step(
             Select::new(message, options.to_vec())
                 .with_help_message(&format!("↑↓ 移动 · Enter 确认 · {HELP}"))
@@ -58,6 +101,9 @@ impl Prompt for Terminal {
         options: &[String],
         defaults: &[usize],
     ) -> Result<Step<Vec<usize>>> {
+        if tui::active() {
+            return panel(tui::MultiPanel::new(message, options, defaults));
+        }
         step(
             MultiSelect::new(message, options.to_vec())
                 .with_default(defaults)
@@ -66,15 +112,26 @@ impl Prompt for Terminal {
                 .map(|chosen| chosen.into_iter().map(|o| o.index).collect()),
         )
     }
-    fn text(&mut self, message: &str, initial: &str) -> Result<Step<String>> {
+    fn text(&mut self, message: &str, initial: &str, example: &str) -> Result<Step<String>> {
+        if tui::active() {
+            return panel(tui::TextPanel::new(message, initial, example, false));
+        }
+        let help = format!("例：{example} · {HELP}");
         step(
             Text::new(message)
                 .with_initial_value(initial)
-                .with_help_message(HELP)
+                .with_placeholder(example)
+                .with_help_message(if example.is_empty() { HELP } else { &help })
                 .prompt(),
         )
     }
     fn confirm(&mut self, message: &str, default: bool) -> Result<Step<bool>> {
+        if tui::active() {
+            return panel(tui::ConfirmPanel {
+                message: message.to_owned(),
+                yes: default,
+            });
+        }
         step(
             Confirm::new(message)
                 .with_default(default)
@@ -139,7 +196,7 @@ impl Prompt for Scripted {
             other => panic!("{message}: expected multi-select, got {other:?}"),
         })
     }
-    fn text(&mut self, message: &str, _: &str) -> Result<Step<String>> {
+    fn text(&mut self, message: &str, _: &str, _: &str) -> Result<Step<String>> {
         Ok(match self.answer(message) {
             Answer::Text(s) => Step::Next(s.to_owned()),
             Answer::Back => Step::Back,

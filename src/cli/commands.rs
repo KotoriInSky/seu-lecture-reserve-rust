@@ -282,9 +282,8 @@ pub fn config(ctx: &Ctx, command: ConfigCommand) -> Result<()> {
                 debug_assert!(all);
                 if !force {
                     ctx.require_input("恢复全部默认配置的确认")?;
-                    if !inquire::Confirm::new("把全部配置恢复为默认值？")
-                        .with_default(false)
-                        .prompt()?
+                    use super::prompt::{Prompt, Step, Terminal};
+                    if Terminal.confirm("把全部配置恢复为默认值？", false)? != Step::Next(true)
                     {
                         return Err(CliError::new(ErrorKind::Cancelled, "已取消").into());
                     }

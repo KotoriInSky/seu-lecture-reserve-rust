@@ -111,17 +111,28 @@ pub fn edit_preferences(prompt: &mut impl Prompt, current: &Config) -> Result<St
     );
     let mut config = current.clone();
     let f = &mut config.filter;
-    f.titles = split_values(&next!(
-        prompt.text("指定讲座完整名称：", &f.titles.join("；"))
-    ));
-    f.categories = split_values(&next!(prompt.text("讲座类别：", &f.categories.join("；"))));
-    f.campuses = split_values(&next!(prompt.text("校区：", &f.campuses.join("；"))));
+    f.titles = split_values(&next!(prompt.text(
+        "指定讲座完整名称：",
+        &f.titles.join("；"),
+        "【线上】示例讲座；【线下】另一场讲座（多个用分号分隔，留空不限）"
+    )));
+    f.categories = split_values(&next!(prompt.text(
+        "讲座类别：",
+        &f.categories.join("；"),
+        "人文与科学素养系列讲座_其他（留空不限）"
+    )));
+    f.campuses = split_values(&next!(prompt.text(
+        "校区：",
+        &f.campuses.join("；"),
+        "九龙湖校区；四牌楼校区；丁家桥校区（留空不限）"
+    )));
     f.online = next!(prompt.confirm("包括线上讲座？", f.online));
     f.offline = next!(prompt.confirm("包括线下讲座？", f.offline));
     f.buffer_minutes = loop {
         let text = next!(prompt.text(
             "场次间缓冲分钟数（0 表示首尾相接允许）：",
-            &f.buffer_minutes.to_string()
+            &f.buffer_minutes.to_string(),
+            "0 或 15，范围 0–1440"
         ));
         match text.trim().parse::<i64>() {
             Ok(v) if (0..=1440).contains(&v) => break v,
@@ -136,19 +147,29 @@ pub fn edit_preferences(prompt: &mut impl Prompt, current: &Config) -> Result<St
 }
 
 pub fn edit_ocr_paths(prompt: &mut impl Prompt, current: &Config) -> Result<Step<Config>> {
-    let mut ask = |label: &str, initial: &std::path::Path| -> Result<Step<PathBuf>> {
-        let text = next!(prompt.text(label, &initial.to_string_lossy()));
-        let path = PathBuf::from(text.trim().trim_matches('"'));
-        ensure!(path.is_file(), "文件不存在：{}", path.display());
-        Ok(Step::Next(path))
-    };
+    let mut ask =
+        |label: &str, initial: &std::path::Path, example: &str| -> Result<Step<PathBuf>> {
+            let text = next!(prompt.text(label, &initial.to_string_lossy(), example));
+            let path = PathBuf::from(text.trim().trim_matches('"'));
+            ensure!(path.is_file(), "文件不存在：{}", path.display());
+            Ok(Step::Next(path))
+        };
     let old = &current.ocr;
     let ocr = OcrPaths {
-        model: next!(ask("ddddocr common_old.onnx 文件：", &old.model)),
-        dictionary: next!(ask("配套 ddddocr 字符配置 JSON 文件：", &old.dictionary)),
+        model: next!(ask(
+            "ddddocr common_old.onnx 文件：",
+            &old.model,
+            r"E:\ocr\common_old.onnx（可把文件拖进终端）"
+        )),
+        dictionary: next!(ask(
+            "配套 ddddocr 字符配置 JSON 文件：",
+            &old.dictionary,
+            r"E:\ocr\ddddocr-charset.json"
+        )),
         runtime: next!(ask(
             "ONNX Runtime 动态库（Windows .dll / Linux .so）：",
-            &old.runtime
+            &old.runtime,
+            r"E:\ocr\onnxruntime\lib\onnxruntime.dll"
         )),
     };
     Ok(Step::Next(Config {

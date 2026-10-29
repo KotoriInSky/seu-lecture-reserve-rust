@@ -769,6 +769,7 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
         if let Some(session) = &slot {
             let _ = session.client.save_session();
         }
+        tui::set_status(&status_line(&ctx, &slot));
         // The boxed prompt shows the state in its footer; the simple one
         // reprints it above the next prompt.
         if !reader.boxed() {
