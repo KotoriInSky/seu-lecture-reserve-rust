@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 /// Reads `queryActivityList.do` within the per-run request budget and keeps
@@ -77,10 +78,61 @@ fn settled(listing: &Listing, ids: &[String]) -> Option<WaitEnd> {
     }
 }
 
+/// Bottom status line: redrawn in place on a terminal, once a minute when
+/// redirected, never under `--json`/`-q`. Cleared when dropped.
+struct StatusLine {
+    enabled: bool,
+    live: bool,
+    width: usize,
+    last_plain: Option<Instant>,
+}
+impl StatusLine {
+    fn new(ctx: &Ctx) -> Self {
+        let enabled = !ctx.quiet && !ctx.json;
+        Self {
+            enabled,
+            live: enabled && std::io::stderr().is_terminal(),
+            width: 0,
+            last_plain: None,
+        }
+    }
+    fn show(&mut self, text: &str) {
+        if !self.enabled {
+            return;
+        }
+        if self.live {
+            // Wide (CJK) characters take two columns.
+            let width: usize = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            let pad = self.width.saturating_sub(width);
+            eprint!("\r{text}{}", " ".repeat(pad));
+            let _ = std::io::stderr().flush();
+            self.width = width;
+        } else if self
+            .last_plain
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            eprintln!("{text}");
+            self.last_plain = Some(Instant::now());
+        }
+    }
+    fn clear(&mut self) {
+        if self.live && self.width > 0 {
+            eprint!("\r{}\r", " ".repeat(self.width));
+            let _ = std::io::stderr().flush();
+            self.width = 0;
+        }
+    }
+}
+impl Drop for StatusLine {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Prints a line per target whose status text changed since the last call.
 struct Changes(BTreeMap<String, String>);
 impl Changes {
-    fn report(&mut self, ctx: &Ctx, listing: &Listing, ids: &[String]) {
+    fn report(&mut self, ctx: &Ctx, line: &mut StatusLine, listing: &Listing, ids: &[String]) {
         let stamp = chrono::Local::now().format("%H:%M:%S");
         for id in ids {
             let status = listing.statuses.get(id).cloned().unwrap_or("未知".into());
@@ -91,6 +143,7 @@ impl Changes {
                     .find(|l| &l.id == id)
                     .map(|l| l.title.as_str())
                     .unwrap_or(id);
+                line.clear();
                 ctx.info(format!("[{stamp}] {status} — {title}"));
                 self.0.insert(id.clone(), status);
             }
@@ -110,8 +163,9 @@ pub fn wait_for_open(
     let _phase = signal::enter(Phase::Waiting);
     let deadline = Instant::now() + window;
     let (mut poller, mut listing) = Poller::new(ctx, session)?;
+    let mut status = StatusLine::new(ctx);
     let mut changes = Changes(BTreeMap::new());
-    changes.report(ctx, &listing, ids);
+    changes.report(ctx, &mut status, &listing, ids);
     let mut announced = false;
     loop {
         if let Some(end) = settled(&listing, ids) {
@@ -141,10 +195,21 @@ pub fn wait_for_open(
                     ));
                     announced = true;
                 }
-                match schedule::poll_delay(left) {
-                    Some(d) => d,
-                    None => return Ok((listing, WaitEnd::Missed)),
-                }
+                let Some(d) = schedule::poll_delay(left) else {
+                    return Ok((listing, WaitEnd::Missed));
+                };
+                let phrase = if left > chrono::TimeDelta::zero() {
+                    format!("距开放 {}", schedule::format_delta(left))
+                } else {
+                    format!("已过开放时间 {}", schedule::format_delta(-left))
+                };
+                status.show(&format!(
+                    "⏳ {} {} · {phrase} · 已查询 {} 次 · Ctrl+C 停止等待",
+                    poller.clock.now().format("%H:%M:%S"),
+                    first_status(&listing, ids),
+                    poller.requests
+                ));
+                d
             }
             None => {
                 if !announced {
@@ -154,6 +219,12 @@ pub fn wait_for_open(
                     ));
                     announced = true;
                 }
+                status.show(&format!(
+                    "⏳ {} {} · 已查询 {} 次 · Ctrl+C 停止等待",
+                    chrono::Local::now().format("%H:%M:%S"),
+                    first_status(&listing, ids),
+                    poller.requests
+                ));
                 fallback
             }
         };
@@ -173,8 +244,18 @@ pub fn wait_for_open(
             return Ok((listing, WaitEnd::Stopped));
         }
         listing = poller.read()?;
-        changes.report(ctx, &listing, ids);
+        changes.report(ctx, &mut status, &listing, ids);
     }
+}
+
+/// Status text of the first target still waiting, e.g. `未开放（0/150）`.
+fn first_status(listing: &Listing, ids: &[String]) -> String {
+    ids.iter()
+        .find(|id| availability(listing, id) == Some(Availability::NotOpen))
+        .or(ids.first())
+        .and_then(|id| listing.statuses.get(id))
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub fn targets(listing: &Listing, matches: impl Fn(&Lecture) -> bool) -> Vec<String> {
@@ -217,8 +298,9 @@ pub fn watch(ctx: &Ctx, args: &WatchArgs, slot: &mut Option<Session>) -> Result<
         args.interval.as_secs(),
         window.as_secs().div_ceil(60)
     ));
+    let mut status = StatusLine::new(ctx);
     let mut changes = Changes(BTreeMap::new());
-    changes.report(ctx, &listing, &ids);
+    changes.report(ctx, &mut status, &listing, &ids);
     let end = loop {
         if args.exit_on_open && settled(&listing, &ids) == Some(WaitEnd::Opened) {
             break WaitEnd::Opened;
@@ -227,6 +309,13 @@ pub fn watch(ctx: &Ctx, args: &WatchArgs, slot: &mut Option<Session>) -> Result<
         if now >= deadline {
             break WaitEnd::TimedOut;
         }
+        status.show(&format!(
+            "⏳ {} 监控 {} 场 · 已查询 {} 次 · 剩余 {} · Ctrl+C 停止",
+            chrono::Local::now().format("%H:%M:%S"),
+            ids.len(),
+            poller.requests,
+            schedule::format_delta(chrono::TimeDelta::from_std(deadline - now).unwrap_or_default())
+        ));
         if !signal::sleep(args.interval.min(deadline - now)) {
             break WaitEnd::Stopped;
         }
@@ -234,8 +323,9 @@ pub fn watch(ctx: &Ctx, args: &WatchArgs, slot: &mut Option<Session>) -> Result<
             break WaitEnd::TimedOut;
         }
         listing = poller.read()?;
-        changes.report(ctx, &listing, &ids);
+        changes.report(ctx, &mut status, &listing, &ids);
     };
+    drop(status);
     let polls = poller.requests;
     session.client.save_session()?;
     let end_text = match end {

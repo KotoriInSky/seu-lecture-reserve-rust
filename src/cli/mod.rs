@@ -65,7 +65,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 登录或检查会话
+    /// 登录统一认证（--check 只检查已保存会话）
     Login(LoginArgs),
     /// 清除本地会话（--all 同时删除保存的凭据）
     Logout {
@@ -77,7 +77,7 @@ pub enum Command {
     List(ListArgs),
     /// 只读监控讲座状态变化（不提交）
     Watch(WatchArgs),
-    /// 预约指定讲座（默认人工确认；会写学校数据）
+    /// 预约指定讲座：有余票直接提交（会写学校数据）
     Book(BookArgs),
     /// 查看或修改本地配置
     #[command(subcommand)]
@@ -142,7 +142,7 @@ pub struct BookArgs {
     /// 只登录、读取并做本地检查，打印将提交的场次，不发送写请求
     #[arg(long, conflicts_with = "yes")]
     pub dry_run: bool,
-    /// 跳过最终确认（只允许单个目标）
+    /// 非交互运行时必须给出，表示允许直接提交（只允许单个目标）
     #[arg(short = 'y', long)]
     pub yes: bool,
     /// 把本次筛选与 booking 参数写回当前配置文件（不含 OCR 路径）
@@ -155,7 +155,7 @@ pub struct LoginArgs {
     /// 从 stdin 读取 {"card_number":"…","password":"…"}；只用内存会话，不写盘
     #[arg(long, conflicts_with = "check")]
     pub credentials_stdin: bool,
-    /// 忽略现有会话，重新认证
+    /// 兼容旧参数：login 现在总是重新认证
     #[arg(long, conflicts_with = "check")]
     pub force: bool,
     /// 只检查已保存的会话是否有效，不输入或保存凭据

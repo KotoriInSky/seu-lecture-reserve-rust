@@ -40,7 +40,7 @@ enum ReplCommand {
     },
     /// 只读列出讲座
     List(ListArgs),
-    /// 预约：不带参数走菜单流程；带参数同 book 子命令（需确认，不支持 --yes）
+    /// 预约：不带参数走菜单流程；带参数同 book 子命令
     Book {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -263,9 +263,6 @@ fn dispatch(ctx: &mut Ctx, slot: &mut Option<Session>, words: Vec<String>) -> Re
             interactive::run_action(ctx, &mut prompt, slot, MenuAction::Book)?
         }
         ReplCommand::Book { args } => match BookLine::try_parse_from(args) {
-            Ok(line) if line.args.yes || line.args.fast => {
-                bail!("交互模式中预约必须人工确认；--yes/--fast 仅用于 book 子命令")
-            }
             Ok(line) => book::book(ctx, &line.args, slot)?,
             Err(e) => {
                 let _ = e.print();

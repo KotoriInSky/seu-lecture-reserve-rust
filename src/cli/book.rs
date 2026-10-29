@@ -1,7 +1,6 @@
 //! `book`: resolve targets, optionally wait for opening, confirm, submit.
 use super::exit::{CliError, ErrorKind};
-use super::interactive::{choose_lectures, confirm_submit};
-use super::prompt::{Step, Terminal};
+use super::interactive::{preselected, submit_hint};
 use super::session::Session;
 use super::submit::{self, SubmitOptions};
 use super::wait::{WaitEnd, wait_for_open};
@@ -181,19 +180,8 @@ pub fn book(ctx: &Ctx, args: &BookArgs, slot: &mut Option<Session>) -> Result<()
         return Err(none("目标当前不可预约", ""));
     }
 
-    let selected = if candidates.len() > 1 {
-        match choose_lectures(
-            &mut Terminal,
-            &candidates,
-            &config.last_selected_ids,
-            buffer,
-        )? {
-            Step::Next(s) if !s.is_empty() => s,
-            _ => return Err(CliError::new(ErrorKind::Cancelled, "未选择讲座，未提交").into()),
-        }
-    } else {
-        candidates
-    };
+    // Targets were named by --id/--title, so they are already the selection.
+    let selected = preselected(&candidates, buffer)?;
 
     if args.dry_run {
         if ctx.json {
@@ -214,9 +202,7 @@ pub fn book(ctx: &Ctx, args: &BookArgs, slot: &mut Option<Session>) -> Result<()
         }
         return Ok(());
     }
-    if !args.yes && !confirm_submit(&mut Terminal, selected.len())? {
-        return Err(CliError::new(ErrorKind::Cancelled, "已取消，未提交任何预约").into());
-    }
+    ctx.info(submit_hint(&selected));
     let reports = submit::submit(
         ctx,
         session,

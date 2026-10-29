@@ -59,18 +59,17 @@ pub fn login(ctx: &Ctx, args: &LoginArgs, slot: &mut Option<Session>) -> Result<
             json!({"logged_in": true, "persisted": false}),
         );
     }
+    // `login` always authenticates afresh; use `--check` to only test the session.
     let session = session(ctx, slot, proxy)?;
-    if args.force {
-        ctx.info("正在重新认证……");
-        session.login(ctx)?;
-    }
+    ctx.info("正在登录统一认证……");
+    session.login(ctx)?;
     session.read(ctx, |c| c.lectures())?;
     session.client.save_session()?;
     let persisted = storage::persistence_available();
-    let message = match (session.renewed() || args.force, persisted) {
-        (true, true) => "登录成功，会话已加密保存。",
-        (true, false) => "登录成功；当前平台只在内存中保留会话。",
-        (false, _) => "已登录（会话有效）。",
+    let message = if persisted {
+        "登录成功，会话已加密保存。"
+    } else {
+        "登录成功；当前平台只在内存中保留会话。"
     };
     report(
         ctx,

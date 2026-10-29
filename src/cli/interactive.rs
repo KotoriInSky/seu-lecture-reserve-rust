@@ -204,30 +204,50 @@ pub fn choose_lectures(
     }
 }
 
-/// Final gate before any write; `Esc` is treated as "no".
-pub fn confirm_submit(prompt: &mut impl Prompt, count: usize) -> Result<bool> {
-    Ok(matches!(
-        prompt.confirm(
-            &format!("开始预约选中的 {count} 场讲座？将向学校系统提交预约"),
-            false
-        )?,
-        Step::Next(true)
-    ))
+/// Lectures named by title are already chosen: take every candidate, but
+/// refuse the whole set if they conflict with each other.
+pub fn preselected(candidates: &[Lecture], buffer_minutes: i64) -> Result<Vec<Lecture>> {
+    let conflicts = selected_conflicts(candidates, buffer_minutes)?;
+    if conflicts.is_empty() {
+        return Ok(candidates.to_vec());
+    }
+    let title = |id: &str| {
+        candidates
+            .iter()
+            .find(|l| l.id == id)
+            .map_or(id.to_owned(), |l| l.title.clone())
+    };
+    let pairs: Vec<_> = conflicts
+        .iter()
+        .map(|(a, b)| format!("{} ↔ {}", title(a), title(b)))
+        .collect();
+    anyhow::bail!(
+        "指定的讲座时间互相冲突，未提交：{}；请调整讲座名称后重试",
+        pairs.join("；")
+    )
+}
+
+/// Bottom hint shown right before submitting; no extra confirmation.
+pub fn submit_hint(selected: &[Lecture]) -> String {
+    let titles: Vec<_> = selected.iter().map(|l| l.title.as_str()).collect();
+    format!(
+        "▶ 有余票，开始提交 {} 场：{} · Ctrl+C 可在当前场次核验后停止",
+        selected.len(),
+        titles.join("、")
+    )
 }
 
 pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>) -> Result<()> {
-    match prompt.confirm("修改上次的筛选偏好？", false)? {
-        Step::Back => return Ok(()),
-        Step::Next(true) => match edit_preferences(prompt, &ctx.config)? {
-            Step::Next(config) => persist(ctx, config)?,
-            Step::Back => {
-                println!("已放弃更改，返回主菜单。");
-                return Ok(());
-            }
-        },
-        Step::Next(false) => {}
-    }
     let mut config = ctx.config.clone();
+    // Load OCR before waiting so submission can start the moment seats open.
+    if !config.ocr.is_configured() {
+        println!("预约需要配置本地 OCR 模型。");
+        match edit_ocr_paths(prompt, &config)? {
+            Step::Next(c) => config = c,
+            Step::Back => return Ok(()),
+        }
+    }
+    let mut ocr = Ocr::load(&config.ocr)?;
     let preferences = config.filter.preferences();
     let buffer_minutes = config.filter.buffer_minutes;
     let ctx_ref: &Ctx = ctx;
@@ -254,7 +274,7 @@ pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>)
             let (fresh, end) = wait_for_open(ctx_ref, session, &waiting, window, fallback)?;
             listing = fresh;
             match end {
-                WaitEnd::Opened => println!("目标讲座已开放，继续选择。"),
+                WaitEnd::Opened => println!("目标讲座已开放。"),
                 WaitEnd::Settled => println!("目标讲座不再显示为未开放。"),
                 WaitEnd::TimedOut => println!("等待超时，目标仍未开放。"),
                 WaitEnd::Missed => println!("开放时间已过 60 秒仍未开放，停止等待。"),
@@ -271,32 +291,25 @@ pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>)
         println!("当前没有符合筛选条件且可预约的讲座。");
         return Ok(());
     }
-    let selected = match choose_lectures(
-        prompt,
-        &candidates,
-        &config.last_selected_ids,
-        buffer_minutes,
-    )? {
-        Step::Back => return Ok(()),
-        Step::Next(s) if s.is_empty() => {
-            println!("未选择讲座，返回主菜单。");
-            return Ok(());
+    let selected = if preferences.titles.is_empty() {
+        match choose_lectures(
+            prompt,
+            &candidates,
+            &config.last_selected_ids,
+            buffer_minutes,
+        )? {
+            Step::Back => return Ok(()),
+            Step::Next(s) if s.is_empty() => {
+                println!("未选择讲座，返回主菜单。");
+                return Ok(());
+            }
+            Step::Next(s) => s,
         }
-        Step::Next(s) => s,
+    } else {
+        preselected(&candidates, buffer_minutes)?
     };
     config.last_selected_ids = selected.iter().map(|l| l.id.clone()).collect();
-    if !config.ocr.is_configured() {
-        println!("预约需要配置本地 OCR 模型。");
-        match edit_ocr_paths(prompt, &config)? {
-            Step::Next(c) => config = c,
-            Step::Back => return Ok(()),
-        }
-    }
-    let mut ocr = Ocr::load(&config.ocr)?;
-    if !confirm_submit(prompt, selected.len())? {
-        println!("未提交任何预约。");
-        return persist(ctx, config);
-    }
+    println!("{}", submit_hint(&selected));
     let reports = submit::submit(
         ctx_ref,
         session,
@@ -392,9 +405,21 @@ mod tests {
     }
 
     #[test]
-    fn esc_on_confirmation_never_submits() {
-        assert!(!confirm_submit(&mut Scripted::new([Answer::Back]), 1).unwrap());
-        assert!(!confirm_submit(&mut Scripted::new([Answer::Confirm(false)]), 1).unwrap());
-        assert!(confirm_submit(&mut Scripted::new([Answer::Confirm(true)]), 1).unwrap());
+    fn named_lectures_are_taken_without_reselection_unless_they_conflict() {
+        let ok = [lecture("a", 9), lecture("c", 13)];
+        let ids: Vec<_> = preselected(&ok, 0)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
+        let clash = [lecture("a", 9), lecture("b", 9)];
+        assert!(
+            preselected(&clash, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("冲突")
+        );
+        assert!(submit_hint(&ok).contains("2 场"));
     }
 }

@@ -114,9 +114,6 @@ impl Session {
         }
         Ok(self.credentials.as_ref().unwrap())
     }
-    pub fn renewed(&self) -> bool {
-        self.renewed
-    }
     pub fn login(&mut self, ctx: &Ctx) -> Result<()> {
         let credentials = self.credentials(ctx)?.clone();
         self.client.clear_session()?;

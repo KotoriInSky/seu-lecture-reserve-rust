@@ -6,7 +6,7 @@
 ## 0. 30 秒速览
 
 - **项目**：东南大学讲座预约的 **Rust CLI 1.0.0**（edition 2024，GPL-3.0-only），交互式终端菜单；不是服务端，也不使用 Selenium。
-- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`version`（CLI 2.0 M1–M3，见 `docs/CLI_SPEC.md`）。预约默认人工确认；`book --yes` 可无人值守提交（仅单场），`--fast` 须配 `--yes`。
+- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`version`（CLI 2.0 M1–M3，见 `docs/CLI_SPEC.md`）。预约不再二次确认：目标确定（指定名称/`--id`/勾选完成）后有余票即提交；非交互运行 `book` 必须加 `--yes`（仅单场），`--fast` 须配 `--yes`。
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
@@ -72,7 +72,7 @@ cargo build --release --locked
 - `cargo run --locked --example check_connection`：**真实登录 + 只读查询**，交互输入；仅在用户明确要求时运行。
 - `--credentials-stdin`：仅从 stdin 读含 `card_number` / `password` 的 JSON，并强制内存会话；适合可信进程管道，避免密码进命令行/临时文件。
 - 主程序 `cargo run --release` 会真实操作学校系统（含预约写入）；未获用户同意不得运行，也不要用脚本驱动这个交互式 TUI。离线检查 REPL 可用 `-d target\<临时目录> --no-history` 启动，只看横幅/状态行/`Ctrl+C` 退出，不输入 `/list`、`/login`、`/book`。
-- 交互层新增提示一律走 `Prompt` trait，确认写操作时 `Back` 必须等于"否"（`confirm_submit`）。
+- 交互层新增提示一律走 `Prompt` trait；多选时 `Back` 不得提交。按用户 2026-10-29 要求已去掉提交前的二次确认，改为提交前打印 `submit_hint`；不要在没有用户要求时恢复或新增确认。
 - 子命令 `login`、`list`、`watch` 会真实登录/查询（只读）；`book` 会写学校数据（`--dry-run` 除外）。均仅在用户明确要求时运行，`book --yes` 绝不由 Agent 自行运行。`config`、`version`、`logout`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑。
 - 入口 302 到 VPN 门户 = 网络/代理问题（按 `USER_GUIDE`、`docs/LINUX.md` 排查），不要循环重试。
 - 验证码错误可能只返回 `code=-1` 文案；不要多设备/多会话同时取码，服务端验证码会互相失效。
