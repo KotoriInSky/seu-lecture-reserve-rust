@@ -23,19 +23,28 @@ cargo run --locked --example check_connection
 
 该示例只登录和查询。Windows 默认读取主程序保存的加密凭据；Linux 在终端询问账号和密码。
 
-示例另有 `--credentials-stdin` 参数，从标准输入接收含 `card_number` 和 `password` 的 JSON，并强制使用内存会话。可由可信进程通过管道传递凭据，避免把密码写进命令行或临时文件。主程序仍通过交互菜单使用。
+示例另有 `--credentials-stdin` 参数，从标准输入接收含 `card_number` 和 `password` 的 JSON，并强制使用内存会话。主程序的等价入口是 `login --credentials-stdin`。
 
 ## 项目结构
 
 | 文件 | 内容 |
 | --- | --- |
-| `src/main.rs` | 菜单、账号输入和批次入口 |
+| `src/main.rs` | 入口，调用 `cli::main` 并返回退出码 |
+| `src/cli/mod.rs` | clap 参数定义、全局上下文与分发 |
+| `src/cli/commands.rs` | `login`/`logout`/`list`/`config` 子命令 |
+| `src/cli/interactive.rs` | 交互菜单与预约批次入口 |
+| `src/cli/session.rs` | 凭据、会话与一次性重新认证 |
+| `src/cli/output.rs`、`src/cli/exit.rs` | JSON 输出、错误分类与退出码 |
 | `src/auth.rs` | 统一认证和 Cookie 会话 |
 | `src/api.rs` | 业务请求及响应解析 |
 | `src/domain.rs` | 筛选和时间冲突 |
 | `src/batch.rs` | 顺序预约、重试和结果核验 |
 | `src/ocr.rs` | 图片预处理、ONNX 推理和 CTC 解码 |
-| `src/config.rs`、`src/storage.rs` | 配置及加密存储 |
+| `src/config.rs` | `config.json` 模型、校验、键路径读写、旧 TOML 迁移与原子写入 |
+| `src/storage.rs` | DPAPI 加密存储 |
 | `tests/core.rs` | 模拟后端业务测试 |
+| `tests/cli.rs` | 二进制黑盒测试（帮助、退出码、配置与迁移；不联网） |
 
 模型与运行库的准备方法见 [OCR 配置](OCR_MODEL.md)。
+
+CLI 交互与参数化子命令的已确认执行规格见 [CLI 2.0 执行规格](CLI_SPEC.md)，背景与详细草案见 [CLI 重设计（RFC）](CLI_REDESIGN.md)。

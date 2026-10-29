@@ -1,0 +1,323 @@
+# CLI 使用说明
+
+本文只讲**怎么操作**：从启动、选菜单，到看到预约结果。编译方法见 [README](../README.md#编译)，筛选规则、存储位置和网络问题见 [使用指南](USER_GUIDE.md)，OCR 文件准备见 [OCR 模型配置](OCR_MODEL.md)。
+
+适用于当前开发版（2.0 开发中，已完成 M1）。不带参数启动进入**交互式终端菜单**；带子命令（`login`、`logout`、`list`、`config`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约目前只能在交互菜单中完成并需要人工确认；没有定时、候补、并发或无人值守模式。
+
+## 速查
+
+| 我想…… | 怎么做 |
+| --- | --- |
+| 验证账号、网络、查看讲座 | 菜单选 `只读查询讲座`（不需要 OCR） |
+| 配置预约用的验证码识别 | 先按 [OCR 配置](OCR_MODEL.md) 准备文件，再选 `配置 OCR 文件` |
+| 改筛选条件、缓冲时间、代理 | 菜单选 `修改筛选与网络偏好` |
+| 预约讲座 | 菜单选 `查询并选择讲座预约` |
+| 换账号 | Windows 菜单选 `更换账号` |
+
+整体流程：
+
+```text
+启动 → 主菜单 → 账号/登录 → 读取讲座列表
+                       ├─ 只读查询：直接结束
+                       └─ 预约：筛选 → 多选 → 冲突检查 → 确认 → 逐场提交 → 核验 → 结果报告
+```
+
+## 1. 启动
+
+如果还没有编译，先按 [README](../README.md#编译) 安装 Rust 并执行 `cargo build --release --locked`。然后在仓库根目录执行（Windows PowerShell）：
+
+```powershell
+cargo run --release --locked
+# 或者直接运行已编译的程序
+.\target\release\seu-lecture-reserve.exe
+```
+
+Linux：
+
+```bash
+cargo run --release --locked
+# 或者
+./target/release/seu-lecture-reserve
+```
+
+`cargo run` 第一次会先编译；之后启动很快。编译好的程序可以在任意目录运行，偏好文件始终保存在用户数据目录（见第 7 节）。
+
+启动后显示主菜单：
+
+```text
+东南大学讲座预约 · Rust CLI
+? 本次操作： › 查询并选择讲座预约
+  只读查询讲座
+  修改筛选与网络偏好
+  配置 OCR 文件
+  更换账号              ← 仅 Windows 显示
+  退出
+```
+
+- `↑` / `↓` 移动，回车确认。
+- 在任意输入提示中按 `Esc` 或 `Ctrl+C` 会取消：程序打印 `已取消。` 后退出（返回码 2）。
+- 交互菜单需要真实终端；stdin/stdout 被重定向时程序报错退出（返回码 1）并给出可用的子命令。
+
+## 2. 菜单各项做什么
+
+| 菜单项 | 作用 | 联网/写入 |
+| --- | --- | --- |
+| 查询并选择讲座预约 | 登录 → 列讲座 → 按筛选生成候选 → 多选 → 逐场提交预约 → 核验结果 | 登录、查询，**会提交预约** |
+| 只读查询讲座 | 登录 → 列出全部讲座及状态、已有预约数量，然后结束 | 只读，不提交 |
+| 修改筛选与网络偏好 | 编辑筛选条件、缓冲时间、是否走系统代理 | 不联网 |
+| 配置 OCR 文件 | 填写模型、字符表、ONNX Runtime 三个路径 | 不联网 |
+| 更换账号（仅 Windows） | 重新输入一卡通号和密码，保存新凭据并删除旧会话 | 不联网 |
+| 退出 | 关闭程序 | 不联网 |
+
+`修改筛选与网络偏好`、`配置 OCR 文件`、`更换账号` 保存后回到主菜单；`只读查询讲座` 和 `查询并选择讲座预约` 执行完就退出。想连续做几件事，先改配置，最后再选查询。
+
+## 3. 第一次使用
+
+### 第 1 步：只读查询，确认登录和网络
+
+选择 `只读查询讲座`，按提示输入：
+
+```text
+一卡通号：
+统一认证密码：          ← 不回显
+```
+
+第一次走到需要登录的菜单（`只读查询讲座` 或 `查询并选择讲座预约`）时才会询问账号；之后凭据用当前 Windows 用户的 DPAPI 加密保存在数据目录，后续启动不再询问。密码输错、换电脑或换 Windows 用户后需要重新输入，也可以用 `更换账号` 主动更换。
+
+登录过程：
+
+- 学校要求短信二次认证时，程序先请求发送短信，再提示 `学校已发送短信验证码，请输入：`（同样不回显）；发送失败会报 `短信验证码发送失败，请稍后重试`。
+- 学校要求登录图形验证码时，程序会报 `学校要求登录图形验证码；当前尚未验证该认证分支，请稍后再试` 并停止。这个分支没有实现，换时间重试或先用学校网页登录。
+- 入口被重定向到 VPN 门户时，会报 `未进入学校统一认证页，可能被代理或网络门户重定向`。先关闭程序内的系统代理选项，或检查当前网络。
+
+登录成功后输出类似：
+
+```text
+正在验证登录会话并读取讲座……
+当前 42 场讲座，3 条已有预约记录。
+1. 【线下】示例讲座
+   其他 | 10-15 13:30–15:30 | 九龙湖校区报告厅
+   可预约（649/650）
+2. 【线上】另一场讲座
+   其他 | 10-16 19:00–20:30 | 腾讯会议
+   未开放（0/300）
+```
+
+列表里的状态共有 `可预约`、`未开放`、`预约已结束`、`名额已满`、`已预约`、`已取消`，括号内是 `已预约人数/总名额`。这一步不需要 OCR，也不受筛选条件影响，列出的是全部讲座；看完程序直接结束。
+
+### 第 2 步：准备并配置 OCR（预约才需要）
+
+只读查询不需要 OCR。要提交预约，需要三个本地文件，准备方法见 [OCR 模型配置](OCR_MODEL.md)：
+
+1. `common_old.onnx` 模型。
+2. 配套的 `ddddocr-charset.json` 字符表。
+3. ONNX Runtime 动态库（Windows 为 `onnxruntime.dll`，Linux 为 `.so`），同目录保留配套的 providers 库。
+
+然后选 `配置 OCR 文件`，依次填写三个完整路径：
+
+```text
+ddddocr common_old.onnx 文件：
+配套 ddddocr 字符配置 JSON 文件：
+ONNX Runtime 动态库（Windows .dll / Linux .so）：
+```
+
+可以直接把文件拖进终端（路径带引号也可以，程序会去掉首尾引号）。填写的文件必须真实存在，否则会报 `文件不存在：...` 并退出。移动模型或运行库后要回来重新配置。
+
+### 第 3 步：设置筛选和网络
+
+选择 `修改筛选与网络偏好`，按提示逐项填写：
+
+| 提示 | 说明 |
+| --- | --- |
+| `指定讲座完整名称：` | 多个用英文 `;` 或中文 `；` 分隔；精确匹配完整标题。填了名称就忽略类别和校区条件 |
+| `讲座类别：` / `校区：` | 精确匹配；留空表示不限 |
+| `包括线上讲座？` / `包括线下讲座？` | 默认都包含；关掉对应项会排除该类型 |
+| `场次间缓冲分钟数（0 表示首尾相接允许）：` | 两场活动之间至少留出的间隔，范围 0–1440 分钟 |
+| `通过系统代理访问学校？通常选择否。` | 默认否；需要代理时才开，并且终端本身也要设置好代理环境变量 |
+
+> 筛选会排除满员、未开放、预约已结束、已预约和与已有预约时间冲突的场次。精确匹配意味着标题要一字不差。完整规则见 [使用指南](USER_GUIDE.md#筛选)。
+
+设置会自动保存，下次启动继续使用。
+
+## 4. 预约的完整操作
+
+1. 主菜单选 `查询并选择讲座预约`。
+2. 程序问 `修改上次的筛选偏好？`（默认 `否`）。直接回车沿用上次筛选；选 `是` 会重新走第 3 步的配置。
+3. 输入账号（Windows 已保存凭据时跳过），然后和只读查询一样登录、读取并打印讲座列表。
+4. 程序按筛选条件生成候选场次。若设置了 `指定讲座完整名称` 且目标讲座还显示 `未开放`，程序会保持登录、每 5 秒刷新一次状态并在终端打印当前状态（最多等 30 分钟，`Ctrl+C` 退出），目标开放后自动继续到多选；这种情况不会自动提交。其他没有候选的情况会输出 `当前没有符合筛选条件且可预约的讲座，本次运行结束。` 并退出。
+5. 进入多选：
+
+   ```text
+   ? 选择本次预约的讲座（空格选择，回车继续）： ›
+      [ ] 1 · 【线下】示例讲座 · 10-15 13:30
+   ```
+
+   方向键移动，`空格` 勾选/取消，`回车` 提交。**上次选中的场次会被预选**（保存的是选择动作，不代表已提交），提交前请确认勾选是否正确；本次一个都不选直接回车，会输出 `未选择讲座，本次运行结束。` 并退出。
+6. 如果勾选的场次互相时间冲突，程序打印 `以下所选讲座时间冲突，请重新选择：` 和冲突的标题对，并回到多选重新选，直到没有冲突为止。
+7. 如果还没配置 OCR，会提示 `预约需要配置本地 OCR 模型。` 并当场要求填写三个路径。
+8. 最后确认 `开始预约选中的 N 场讲座？`（默认 `否`）。选 `否` 直接退出，不会提交任何数据。
+9. 确认后逐场处理，每场打印 `正在处理：<标题>`。每场最多尝试 3 次验证码（首次 + 2 次重试）；识别结果不是 4 位数字时打印 `验证码未识别为四位数字，将在次数限制内刷新重试。`。整个过程串行，不会并发，也不会同时开多个会话。
+10. 收到“成功”或“结果不确定”的响应后都会重新查询预约记录核验，最后输出报告：
+
+    ```text
+    本次预约结果：
+    [成功] 【线下】示例讲座 — verified in bookings
+    [失败] 【线上】另一场讲座 — captcha retry limit reached
+    ```
+
+## 5. 结果状态怎么读
+
+| 状态 | 含义 | 建议 |
+| --- | --- | --- |
+| `[成功]` | 服务端返回成功，**且随后的预约记录快照里确实有这个讲座 ID**（`verified in bookings`） | 不需要重复预约 |
+| `[失败]` | 学校明确拒绝（额度、状态变化等），或验证码尝试次数用完 | 可修正原因后重新运行；文案可能是学校返回的中文，也可能是程序的英文原因（见下表） |
+| `[跳过]` | 提交前预检就没通过：已预约、与已有预约冲突、场次不可预约、重复选中，或前一场结果不明导致停止后续提交 | 按提示原因处理；结果不明时先查学校系统 |
+| `[结果待核实]` | 请求发出后无法确认是否成功（服务端响应异常、核验失败等） | **立即到学校系统核对**；程序会停止后续提交，不要当成失败直接重试 |
+
+几个重要语义：
+
+- “成功”只以预约记录为准，服务端返回成功只是前提。
+- 结果不确定时程序不会自动重试写请求，后续场次会被跳过；重新运行前先确认前一次到底有没有约上。
+- 同一批次内最多自动重新认证一次；再失效就按失败处理。
+- 程序不提供取消预约，取消要在学校系统里操作。
+
+报告里常见的英文原因：
+
+| 文案 | 含义 |
+| --- | --- |
+| `verified in bookings` | 成功；已在预约记录中核对到 |
+| `already booked` | 跳过；这条预约本来就存在 |
+| `conflicts with existing booking` | 跳过；与已有预约（含线上）时间冲突 |
+| `lecture is not reservable` | 跳过；场次当前不可预约 |
+| `captcha retry limit reached` | 失败；本场验证码尝试次数用完 |
+| `booking state unknown after prior submission; refresh before continuing` | 跳过；前一场结果不明，后续提交已停止 |
+| `... not present in verification snapshot; no automatic retry` | 待核实；提交后核验时没查到该 ID，也不会自动重试 |
+
+## 6. 运行中取消与中断
+
+- 在菜单或输入提示中按 `Esc` / `Ctrl+C`：打印 `已取消。`，退出（返回码 2）。
+- 不要在提交过程中强行关窗口或 `Ctrl+C`：可能留下“已提交但没来得及核验”的状态。下次启动先跑一次 `只读查询讲座` 核对已有预约，再决定是否重新预约。
+- 出错时程序向 stderr 打印 `错误：...`（可能附 `提示：...`），返回码见 [第 11 节](#11-参数化子命令)。非 0 返回码不代表预约一定失败，先读错误信息。
+
+## 7. 数据与安全
+
+| 平台 | 数据目录 | 保存内容 |
+| --- | --- | --- |
+| Windows | `%LOCALAPPDATA%\SEU\LectureReserve\data` | `config.json`、`credentials.dpapi`、`session.dpapi` |
+| Linux | `~/.local/share/lecturereserve/`（`XDG_DATA_HOME` 可覆盖） | 仅 `config.json`；账号和会话只留在内存 |
+
+数据目录可用 `-d/--data-dir` 或环境变量 `SEU_DATA_DIR` 覆盖。
+
+- Windows 上凭据和登录会话都用当前 Windows 用户的 DPAPI 加密，不能在别的电脑或用户下解密；解密失败时程序提示重新输入。`更换账号` 会更新凭据并删除旧会话。
+- 会话文件损坏时，程序会把它改名为 `session.invalid.dpapi` 再重新登录，这是预期行为。
+- Linux 每次启动都要重新输入账号密码，程序不会写明文凭据或会话文件。
+- `config.json` 是普通 JSON，可用 `config edit` 或 `config set` 修改；每次写入前校验，旧版本保留为 `config.json.bak`。不要在数据目录里放密码、Cookie 之类的明文文件。
+- 旧版的 `preferences.toml` 会在首次启动时迁移为 `config.json`（终端中先询问，无终端时自动迁移），原文件备份为 `preferences.toml.bak`。拒绝迁移时本次只读使用旧文件，修改不会保存。
+- `config.json` 无法解析时会改名为 `config.json.invalid` 并以默认值重建，可从 `.bak` 恢复。
+- 凭据、Cookie、短信验证码不会出现在日志或错误信息里；排查问题时也不要贴出这些内容。
+
+## 8. 只读连接检查（可选）
+
+仓库里另有一个示例程序，只做**真实登录 + 只读查询**，不提交预约。仅在网络/登录排障时使用：
+
+```powershell
+cargo run --locked --example check_connection
+```
+
+Windows 默认复用主程序保存的 DPAPI 凭据；Linux 会提示输入账号和密码。如果学校要求短信二次认证，仍会在终端提示输入验证码。成功时输出讲座数量和已有预约数量。
+
+如果不想交互输入，可以从标准输入传 JSON（会强制使用内存会话，不写会话文件）：
+
+```powershell
+'{"card_number":"你的卡号","password":"你的密码"}' | cargo run --locked --example check_connection -- --credentials-stdin
+```
+
+注意：
+
+- 这是示例程序（`--example`）；主程序对应的是 `login --credentials-stdin`（见第 11 节）。
+- 它仍然会真实访问学校系统并登录；不需要时不要运行。
+- 该模式会把密码放进进程的标准输入，适合可信的本机管道，不要写进脚本参数或临时文件。
+
+## 9. 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| OCR 相关英文报错（如 `Cannot initialize ONNX Runtime`、`Expected one OCR input named input1`） | OCR 三个路径失效或配置不匹配；重新选 `配置 OCR 文件`，保持 providers 库与主运行库同目录 |
+| `文件不存在：...` | 路径写错；填完整绝对路径，或把文件拖进终端 |
+| `当前没有符合筛选条件且可预约的讲座` | 检查开放时间、余量、筛选条件，以及是否与已有预约冲突 |
+| 无法连接 / 跳转 VPN 门户 | 检查网络和系统代理；先尝试关闭程序内的代理选项，再设置终端代理环境变量 |
+| `原凭据无法解密，请重新输入。` | 换了 Windows 用户或电脑，按提示重新输入；或选 `更换账号` |
+| `检测到旧配置 ...，迁移为 config.json？` | 选是即可；旧文件会备份为 `preferences.toml.bak` |
+| `保存的会话不可用，将重新登录：...` | 正常兜底，会自动重新登录；反复出现时检查网络或更换账号 |
+| 验证码连续识别失败 | 该场达到 3 次尝试上限后放弃；可换时间重跑，或到学校网页手动预约 |
+| 状态是 `[结果待核实]` | 先登录学校系统核对预约记录，确认没有约上再重试 |
+
+## 10. 相关文档
+
+- [README](../README.md) — 编译、平台验证范围、许可
+- [使用指南](USER_GUIDE.md) — 筛选规则、预约冲突、保存数据与常见问题
+- [OCR 模型配置](OCR_MODEL.md) — 模型、字符表和运行库的准备方法
+- [Linux 与 WSL2](LINUX.md) — Linux 编译、OCR 运行库、WSL 网络
+- [开发说明](DEVELOPMENT.md) — 测试、结构、真实接口检查
+- [学校接口](HTTP_PROTOCOL.md) — 已核实的认证和预约接口
+
+## 11. 参数化子命令
+
+所有子命令都支持 `--help`。全局参数可写在子命令前后：
+
+| 参数 | 说明 |
+| --- | --- |
+| `-d, --data-dir <DIR>` | 覆盖数据目录（`SEU_DATA_DIR`） |
+| `-c, --config <FILE>` | 使用另一份 JSON 配置（profile，`SEU_CONFIG`）；不存在时按默认值，写入时创建 |
+| `--json` | stdout 只输出一个 JSON 文档，提示走 stderr；隐含 `--no-input` |
+| `-q, --quiet` | 只保留错误与最终结果 |
+| `--no-input` | 禁止交互提示；需要输入时直接报错 |
+
+```powershell
+seu-lecture-reserve login                 # 会话有效则直接通过，否则用保存的凭据或终端输入登录
+seu-lecture-reserve login --check         # 只检查已保存会话（Windows），不输入凭据
+seu-lecture-reserve login --force         # 忽略现有会话重新认证
+'{"card_number":"…","password":"…"}' | seu-lecture-reserve login --credentials-stdin   # 仅内存会话，不写盘
+seu-lecture-reserve logout [--all]        # 删除会话；--all 同时删除保存的凭据
+
+seu-lecture-reserve list                  # 只读列出全部讲座
+seu-lecture-reserve list --candidates --title "【线上】示例讲座"
+seu-lecture-reserve list --candidates --campus 九龙湖校区 --buffer-minutes 15 --save
+seu-lecture-reserve list --json
+
+seu-lecture-reserve config path|show
+seu-lecture-reserve config get filter.buffer_minutes
+seu-lecture-reserve config set filter.buffer_minutes 15
+seu-lecture-reserve config set filter.titles --clear --push "【线上】示例讲座"
+seu-lecture-reserve config unset filter.buffer_minutes
+seu-lecture-reserve config edit | init [--force] | reset (KEY | --all) | migrate [--dry-run]
+```
+
+`list`、`login`、`logout` 会访问学校系统或本地会话；`config` 只改本地文件。不提供 `--card-number`/`--password`，凭据只走终端输入或 `--credentials-stdin`。`login --credentials-stdin` 遇到短信二次认证需要终端，管道模式下会报错。
+
+筛选参数与配置键：
+
+| 参数 | 配置键 |
+| --- | --- |
+| `--title <TEXT>`（可重复） | `filter.titles` |
+| `--category <TEXT>`（可重复） | `filter.categories` |
+| `--campus <TEXT>`（可重复） | `filter.campuses` |
+| `--online true\|false`、`--offline true\|false` | `filter.online`、`filter.offline` |
+| `--buffer-minutes <0-1440>` | `filter.buffer_minutes` |
+| `--proxy` / `--no-proxy` | `network.system_proxy` |
+
+参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`booking.wait_*` 与 `output.*` 目前仅保存，等待/日志功能在后续里程碑接入。
+
+返回码：
+
+| 码 | 含义 |
+| --- | --- |
+| `0` | 成功 |
+| `1` | 参数、配置或内部错误 |
+| `2` | 用户取消 |
+| `3` | 登录失败或会话无效 |
+| `4` | 网络或代理错误 |
+| `5` | `list --candidates` 筛选后无候选 |
+| `6` / `7` | 结果待核实 / 部分失败（预留给 `book`） |
+
+`--json` 下出错时，stderr 输出 `{"error":{"kind":…,"code":…,"message":…,"hint":…}}`，stdout 为空。`list --json` 的每场讲座包含 `status_code`（`open`/`not_open`/`closed`/`full`/`booked`/`cancelled`）、`status_text`、`seats`、`opens_at`、`closes_at`，时间为 RFC 3339。

@@ -20,11 +20,19 @@ Windows 运行 `.\target\release\seu-lecture-reserve.exe`；Linux 运行 `./targ
 
 1. 选择 `只读查询讲座`，输入一卡通号和统一认证密码。
 2. 按 [OCR 配置](docs/OCR_MODEL.md) 准备模型、字符表和运行库，在 `配置 OCR 文件` 中填写路径。
-3. 设置筛选条件，选择 `查询并选择讲座预约`。空格勾选、回车继续，确认后逐场提交。
+3. 设置筛选条件，选择 `查询并选择讲座预约`。空格勾选、回车继续，确认后逐场提交。目标讲座尚未开放时会原地等待并刷新状态（最多 30 分钟）。
 
 程序核验预约结果后退出。当前不提供定时、候补或并发预约。OCR 文件需另行准备，程序运行无需 Python、浏览器或显卡。
 
-操作和筛选规则见 [使用指南](docs/USER_GUIDE.md)。
+也可以不进菜单，直接用子命令：
+
+```sh
+seu-lecture-reserve --help
+seu-lecture-reserve list --candidates
+seu-lecture-reserve config set filter.buffer_minutes 15
+```
+
+操作和筛选规则见 [使用指南](docs/USER_GUIDE.md)，逐屏菜单与子命令见 [CLI 使用说明](docs/CLI_USAGE.md)。
 
 ## 平台
 

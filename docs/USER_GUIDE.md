@@ -1,6 +1,6 @@
 # 使用指南
 
-编译和启动命令见 [README](../README.md#编译)。
+编译和启动命令见 [README](../README.md#编译)，逐屏菜单操作见 [CLI 使用说明](CLI_USAGE.md)。
 
 ## 第一次配置
 
@@ -34,6 +34,8 @@
 
 选择 `查询并选择讲座预约`，用方向键移动、空格勾选、回车继续。上次选择可能会预选；本次未选任何场次则退出。
 
+设置了 `指定讲座完整名称` 时，如果目标还处于 `未开放` 状态，程序会保持登录、每 5 秒刷新一次并在终端反馈状态，最多等待 30 分钟；开放后继续选择，不会自动提交。
+
 已有预约、所选场次和本批刚成功的预约均参与冲突检查，线上也一样。缓冲为 0 时允许首尾相接；为 15 时至少间隔 15 分钟。所选场次互相冲突时需重新选择。
 
 确认后逐场提交，每场最多尝试三次验证码。成功响应还需查询预约记录核验；结果仍不明确时停止后续提交，请到学校系统核查后再重试。取消预约也在学校系统操作。
@@ -44,11 +46,13 @@ Windows 数据目录为 `%LOCALAPPDATA%\SEU\LectureReserve\data`：
 
 | 文件 | 内容 |
 | --- | --- |
-| `preferences.toml` | 筛选条件、缓冲时间、代理设置、OCR 路径和上次选择 |
+| `config.json` | 筛选条件、缓冲时间、代理设置、OCR 路径和上次选择 |
 | `credentials.dpapi` | 当前 Windows 用户加密的账号凭据 |
 | `session.dpapi` | 当前 Windows 用户加密的登录会话 |
 
-Linux 配置默认位于 `~/.local/share/lecturereserve/preferences.toml`，可通过 `XDG_DATA_HOME` 调整；账号和 Cookie 仅存内存，每次启动重新输入。
+Linux 配置默认位于 `~/.local/share/lecturereserve/config.json`，可通过 `XDG_DATA_HOME` 调整；账号和 Cookie 仅存内存，每次启动重新输入。数据目录也可用 `--data-dir` 或 `SEU_DATA_DIR` 指定。
+
+旧版的 `preferences.toml` 在首次启动时迁移为 `config.json`，原文件备份为 `preferences.toml.bak`。配置也可通过 `config` 子命令查看和修改，见 [CLI 使用说明](CLI_USAGE.md#11-参数化子命令)。
 
 Windows 使用 DPAPI 加密保存凭据和会话。换电脑或用户后需重新登录；`更换账号` 菜单会更新凭据并清除旧会话。
 

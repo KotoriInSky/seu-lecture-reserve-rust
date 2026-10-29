@@ -4,12 +4,48 @@ use crate::domain::Lecture;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    Cancelled,
+    Booked,
+    NotOpen,
+    Closed,
+    Full,
+    Open,
+}
+impl Availability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cancelled => "已取消",
+            Self::Booked => "已预约",
+            Self::NotOpen => "未开放",
+            Self::Closed => "预约已结束",
+            Self::Full => "名额已满",
+            Self::Open => "可预约",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LectureState {
+    pub availability: Availability,
+    pub booked: u64,
+    pub total: u64,
+    /// `YYKSSJ`/`YYJSSJ`; absent only where the status did not depend on them.
+    pub opens_at: Option<DateTime<FixedOffset>>,
+    pub closes_at: Option<DateTime<FixedOffset>>,
+}
 pub struct Listing {
     pub lectures: Vec<Lecture>,
+    /// Human-readable status such as `可预约（0/150）`.
     pub statuses: BTreeMap<String, String>,
+    pub states: BTreeMap<String, LectureState>,
+    /// Server clock from `xtdqsj`.
+    pub server_time: DateTime<FixedOffset>,
 }
 fn scalar(value: &Value) -> Option<String> {
     match value {
@@ -88,6 +124,8 @@ pub fn parse_listing(value: &Value) -> Result<Listing> {
     let mut listing = Listing {
         lectures: Vec::new(),
         statuses: BTreeMap::new(),
+        states: BTreeMap::new(),
+        server_time: now,
     };
     for row in rows {
         let id = field(row, "WID")?;
@@ -107,23 +145,44 @@ pub fn parse_listing(value: &Value) -> Result<Listing> {
             scalar(&v["WID"]).as_deref() == Some(&id)
                 && scalar(&v["YY_WID"]).is_some_and(|s| !s.is_empty())
         });
-        let status = if field(row, "FBZT")? == "-1" {
-            "已取消"
-        } else if has_booking {
-            "已预约"
-        } else if now < date(&field(row, "YYKSSJ")?)? {
-            "未开放"
-        } else if now > date(&field(row, "YYJSSJ")?)? {
-            "预约已结束"
-        } else if count >= total {
-            "名额已满"
-        } else {
-            "可预约"
+        let optional_date = |key: &str| {
+            scalar(&row[key])
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| date(&s))
+                .transpose()
         };
-        listing.lectures.push(lecture(row, status == "可预约")?);
+        let opens_at = optional_date("YYKSSJ")?;
+        let closes_at = optional_date("YYJSSJ")?;
+        let availability = if field(row, "FBZT")? == "-1" {
+            Availability::Cancelled
+        } else if has_booking {
+            Availability::Booked
+        } else if now < opens_at.context("学校数据缺少字段 YYKSSJ")? {
+            Availability::NotOpen
+        } else if now > closes_at.context("学校数据缺少字段 YYJSSJ")? {
+            Availability::Closed
+        } else if count >= total {
+            Availability::Full
+        } else {
+            Availability::Open
+        };
         listing
-            .statuses
-            .insert(id, format!("{status}（{count}/{total}）"));
+            .lectures
+            .push(lecture(row, availability == Availability::Open)?);
+        listing.statuses.insert(
+            id.clone(),
+            format!("{}（{count}/{total}）", availability.label()),
+        );
+        listing.states.insert(
+            id,
+            LectureState {
+                availability,
+                booked: count,
+                total,
+                opens_at,
+                closes_at,
+            },
+        );
     }
     Ok(listing)
 }
@@ -263,6 +322,24 @@ mod tests {
         assert!(!listing.lectures[0].reservable);
         assert_eq!(listing.lectures[0].campus, "九龙湖校区");
         assert!(listing.statuses["sample"].contains("满"));
+        let state = &listing.states["sample"];
+        assert_eq!(state.availability, Availability::Full);
+        assert_eq!((state.booked, state.total), (650, 650));
+        assert_eq!(state.opens_at, Some(date("2026-10-14 19:00:00").unwrap()));
+        assert_eq!(listing.server_time, date("2026-10-15 11:00:00").unwrap());
+    }
+    #[test]
+    fn not_open_state_keeps_open_time() {
+        let mut data = fixture();
+        data["datas"]["xtdqsj"] = json!("2026-10-14 18:59:00");
+        let listing = parse_listing(&data).unwrap();
+        assert_eq!(listing.states["sample"].availability, Availability::NotOpen);
+        assert_eq!(listing.statuses["sample"], "未开放（650/650）");
+        data["datas"]["hdlbList"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("YYKSSJ");
+        assert!(parse_listing(&data).is_err());
     }
     #[test]
     fn open_seat_and_booking_state_are_distinct() {

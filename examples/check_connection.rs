@@ -2,13 +2,14 @@
 use anyhow::{Context, Result, ensure};
 use seu_lecture_reserve::{
     auth::SchoolClient,
-    config::{self, Config, Credentials},
+    config::{Credentials, Store},
     storage,
 };
 
 fn main() -> Result<()> {
-    let dir = config::data_dir()?;
-    let config = Config::load()?;
+    let store = Store::resolve(None, None)?;
+    // Read-only: never migrate or write configuration from this example.
+    let config = store.load(|| Ok(false))?.config;
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
         args.is_empty() || args == ["--credentials-stdin"],
@@ -19,13 +20,12 @@ fn main() -> Result<()> {
             .context("标准输入应为包含 card_number 和 password 的 JSON")?;
         (
             credentials,
-            SchoolClient::new_ephemeral(config.use_system_proxy)?,
+            SchoolClient::new_ephemeral(config.network.system_proxy)?,
         )
     } else if storage::persistence_available() {
         (
-            storage::load_secret(&dir.join("credentials.dpapi"))?
-                .context("请先运行主程序配置账号")?,
-            SchoolClient::new(dir.join("session.dpapi"), config.use_system_proxy)?,
+            storage::load_secret(&store.credentials_path())?.context("请先运行主程序配置账号")?,
+            SchoolClient::new(store.session_path(), config.network.system_proxy)?,
         )
     } else {
         (
@@ -35,7 +35,7 @@ fn main() -> Result<()> {
                     .without_confirmation()
                     .prompt()?,
             },
-            SchoolClient::new_ephemeral(config.use_system_proxy)?,
+            SchoolClient::new_ephemeral(config.network.system_proxy)?,
         )
     };
     ensure!(

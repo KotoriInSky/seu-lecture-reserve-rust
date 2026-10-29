@@ -1,0 +1,435 @@
+//! Command-line entry: argument parsing, dispatch, output and exit codes.
+mod commands;
+pub mod exit;
+mod interactive;
+pub mod output;
+mod session;
+
+use crate::config::{Config, Loaded, Store};
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use exit::{CliError, ErrorKind};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "seu-lecture-reserve",
+    version,
+    about = "东南大学讲座预约 CLI：无子命令进入交互菜单，带子命令走参数化模式",
+    after_help = "示例：\n  seu-lecture-reserve list --candidates\n  seu-lecture-reserve list --json\n  seu-lecture-reserve config set filter.buffer_minutes 15\n  seu-lecture-reserve login --check"
+)]
+pub struct Cli {
+    /// 覆盖数据目录（凭据、会话与默认配置所在目录）
+    #[arg(
+        short = 'd',
+        long,
+        global = true,
+        env = "SEU_DATA_DIR",
+        value_name = "DIR"
+    )]
+    pub data_dir: Option<PathBuf>,
+    /// 使用指定 JSON 配置文件（参数 profile）
+    #[arg(
+        short = 'c',
+        long,
+        global = true,
+        env = "SEU_CONFIG",
+        value_name = "FILE"
+    )]
+    pub config: Option<PathBuf>,
+    /// stdout 只输出一个 JSON 文档；提示信息走 stderr；隐含 --no-input
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// 只保留错误与最终结果
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+    /// 禁止交互提示；需要输入或确认时直接报错
+    #[arg(long, global = true)]
+    pub no_input: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// 登录或检查会话
+    Login(LoginArgs),
+    /// 清除本地会话（--all 同时删除保存的凭据）
+    Logout {
+        /// 同时删除保存的账号凭据
+        #[arg(long)]
+        all: bool,
+    },
+    /// 只读列出讲座、状态与名额
+    List(ListArgs),
+    /// 查看或修改本地配置
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// 显示版本
+    Version,
+}
+
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// 从 stdin 读取 {"card_number":"…","password":"…"}；只用内存会话，不写盘
+    #[arg(long, conflicts_with = "check")]
+    pub credentials_stdin: bool,
+    /// 忽略现有会话，重新认证
+    #[arg(long, conflicts_with = "check")]
+    pub force: bool,
+    /// 只检查已保存的会话是否有效，不输入或保存凭据
+    #[arg(long)]
+    pub check: bool,
+}
+
+/// Filter overrides shared by list/watch/book; each maps to a config key.
+#[derive(Debug, Default, Args)]
+pub struct FilterArgs {
+    /// 完整讲座标题，可重复；给出后忽略类别与校区（filter.titles）
+    #[arg(long = "title", value_name = "TEXT")]
+    pub titles: Vec<String>,
+    /// 讲座类别，可重复（filter.categories）
+    #[arg(long = "category", value_name = "TEXT")]
+    pub categories: Vec<String>,
+    /// 校区，可重复（filter.campuses）
+    #[arg(long = "campus", value_name = "TEXT")]
+    pub campuses: Vec<String>,
+    /// 是否包含线上讲座（filter.online）
+    #[arg(long, value_name = "true|false")]
+    pub online: Option<bool>,
+    /// 是否包含线下讲座（filter.offline）
+    #[arg(long, value_name = "true|false")]
+    pub offline: Option<bool>,
+    /// 场次间缓冲分钟数 0–1440（filter.buffer_minutes）
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(0..=1440))]
+    pub buffer_minutes: Option<i64>,
+    /// 通过系统代理访问学校（network.system_proxy）
+    #[arg(long, overrides_with = "no_proxy")]
+    pub proxy: bool,
+    /// 不使用系统代理
+    #[arg(long, overrides_with = "proxy")]
+    pub no_proxy: bool,
+}
+impl FilterArgs {
+    pub fn apply(&self, config: &mut Config) {
+        let f = &mut config.filter;
+        if !self.titles.is_empty() {
+            f.titles = self.titles.clone();
+        }
+        if !self.categories.is_empty() {
+            f.categories = self.categories.clone();
+        }
+        if !self.campuses.is_empty() {
+            f.campuses = self.campuses.clone();
+        }
+        if let Some(v) = self.online {
+            f.online = v;
+        }
+        if let Some(v) = self.offline {
+            f.offline = v;
+        }
+        if let Some(v) = self.buffer_minutes {
+            f.buffer_minutes = v;
+        }
+        if self.proxy {
+            config.network.system_proxy = true;
+        } else if self.no_proxy {
+            config.network.system_proxy = false;
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// 列出全部讲座（默认）
+    #[arg(long, conflicts_with = "candidates")]
+    pub all: bool,
+    /// 只列出按筛选与冲突规则可预约的候选
+    #[arg(long)]
+    pub candidates: bool,
+    /// 把本次筛选参数写回当前配置文件
+    #[arg(long)]
+    pub save: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// 显示配置文件与数据目录路径
+    Path,
+    /// 显示当前生效配置（JSON）
+    Show,
+    /// 读取一个键，如 filter.buffer_minutes
+    Get { key: String },
+    /// 设置一个键；列表键可用 --push/--remove/--clear
+    Set {
+        key: String,
+        value: Option<String>,
+        /// 向列表追加一项，可重复
+        #[arg(long, value_name = "VALUE")]
+        push: Vec<String>,
+        /// 从列表移除一项，可重复
+        #[arg(long, value_name = "VALUE")]
+        remove: Vec<String>,
+        /// 先清空列表
+        #[arg(long)]
+        clear: bool,
+        /// 跳过 ocr.* 路径存在性检查
+        #[arg(long)]
+        force: bool,
+    },
+    /// 把一个键恢复为默认值
+    Unset { key: String },
+    /// 用 $VISUAL/$EDITOR（Windows 默认 notepad）编辑配置，保存后校验
+    Edit,
+    /// 写入默认配置
+    Init {
+        /// 覆盖已有配置
+        #[arg(long)]
+        force: bool,
+    },
+    /// 恢复默认值：指定 KEY 或 --all
+    Reset {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        key: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// 不再确认
+        #[arg(long)]
+        force: bool,
+    },
+    /// 从旧 preferences.toml 迁移
+    Migrate {
+        /// 旧配置路径（默认数据目录下的 preferences.toml）
+        #[arg(long, value_name = "FILE")]
+        from: Option<PathBuf>,
+        /// 只显示迁移结果，不写文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 覆盖已存在的 config.json
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+/// Per-run state shared by every command.
+pub struct Ctx {
+    pub store: Store,
+    pub config: Config,
+    /// False when the legacy file is used read-only (migration declined).
+    pub writable: bool,
+    pub json: bool,
+    pub quiet: bool,
+    pub no_input: bool,
+}
+impl Ctx {
+    /// Progress for humans: stdout normally, stderr under `--json`, none under `-q`.
+    pub fn info(&self, message: impl std::fmt::Display) {
+        if self.quiet {
+            return;
+        }
+        if self.json {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    }
+    pub fn interactive(&self) -> bool {
+        !self.no_input && std::io::stdin().is_terminal()
+    }
+    pub fn require_input(&self, what: &str) -> Result<()> {
+        if self.interactive() {
+            Ok(())
+        } else {
+            Err(CliError::new(
+                ErrorKind::Usage,
+                format!("{what}需要交互输入，但当前禁止交互"),
+            )
+            .hint("在终端中运行，或去掉 --no-input/--json")
+            .into())
+        }
+    }
+    pub fn save(&self, config: &Config) -> Result<()> {
+        if !self.writable {
+            return Err(
+                CliError::new(ErrorKind::Usage, "旧配置尚未迁移，不能保存修改")
+                    .hint("运行 seu-lecture-reserve config migrate")
+                    .into(),
+            );
+        }
+        self.store.write(config)
+    }
+}
+
+fn load(store: &Store, ask: bool) -> Result<Loaded> {
+    store.load(|| {
+        if !ask {
+            return Ok(true);
+        }
+        Ok(inquire::Confirm::new(&format!(
+            "检测到旧配置 {}，迁移为 config.json？",
+            store.legacy_path().display()
+        ))
+        .with_default(true)
+        .prompt()?)
+    })
+}
+
+fn execute(cli: Cli) -> Result<()> {
+    let no_input = cli.no_input || cli.json;
+    let store = Store::resolve(cli.data_dir, cli.config)?;
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if cli.command.is_none() && !tty {
+        return Err(CliError::new(
+            ErrorKind::Usage,
+            "交互模式需要真实终端（当前 stdin/stdout 被重定向）",
+        )
+        .hint("改用参数化命令，例如：seu-lecture-reserve list --json；seu-lecture-reserve --help")
+        .into());
+    }
+    // These subcommands manage the file themselves and must not trigger migration.
+    let skip_load = matches!(
+        cli.command,
+        Some(Command::Version)
+            | Some(Command::Config(
+                ConfigCommand::Path | ConfigCommand::Init { .. } | ConfigCommand::Migrate { .. }
+            ))
+    );
+    let loaded = if skip_load {
+        Loaded {
+            config: Config::default(),
+            source: crate::config::Source::Defaults,
+            notices: vec![],
+        }
+    } else {
+        load(&store, !no_input && std::io::stdin().is_terminal())?
+    };
+    let ctx = Ctx {
+        writable: loaded.writable(),
+        config: loaded.config,
+        store,
+        json: cli.json,
+        quiet: cli.quiet,
+        no_input,
+    };
+    for notice in &loaded.notices {
+        eprintln!("{notice}");
+    }
+    match cli.command {
+        None => interactive::run(ctx),
+        Some(Command::Version) => {
+            if ctx.json {
+                output::print_json(&serde_json::json!({"version": env!("CARGO_PKG_VERSION")}))
+            } else {
+                println!("seu-lecture-reserve {}", env!("CARGO_PKG_VERSION"));
+                Ok(())
+            }
+        }
+        Some(Command::Login(args)) => commands::login(&ctx, &args),
+        Some(Command::Logout { all }) => commands::logout(&ctx, all),
+        Some(Command::List(args)) => commands::list(ctx, &args),
+        Some(Command::Config(cmd)) => commands::config(ctx, cmd),
+    }
+}
+
+/// Parse arguments, run, and return the process exit code.
+pub fn main() -> i32 {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 1 } else { 0 };
+        }
+    };
+    let json = cli.json;
+    match execute(cli) {
+        Ok(()) => 0,
+        Err(error) => {
+            let kind = exit::classify(&error);
+            if json {
+                eprintln!("{}", exit::error_json(&error, kind));
+            } else if kind == ErrorKind::Cancelled {
+                eprintln!("已取消。");
+            } else {
+                eprintln!("错误：{error:#}");
+                if let Some(hint) = exit::hint_for(&error, kind) {
+                    eprintln!("提示：{hint}");
+                }
+            }
+            kind.code()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("seu-lecture-reserve").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn filter_flags_override_config_only_when_given() {
+        let cli = parse(&[
+            "list",
+            "--title",
+            "甲",
+            "--title",
+            "乙",
+            "--online",
+            "false",
+            "--buffer-minutes",
+            "15",
+            "--proxy",
+            "--candidates",
+        ])
+        .unwrap();
+        let Some(Command::List(args)) = cli.command else {
+            panic!("expected list");
+        };
+        assert!(args.candidates);
+        let mut config = Config::default();
+        config.filter.campuses = vec!["九龙湖校区".into()];
+        args.filter.apply(&mut config);
+        assert_eq!(config.filter.titles, ["甲", "乙"]);
+        assert_eq!(config.filter.campuses, ["九龙湖校区"]);
+        assert!(!config.filter.online && config.filter.offline);
+        assert_eq!(config.filter.buffer_minutes, 15);
+        assert!(config.network.system_proxy);
+        assert_eq!(config.last_selected_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn invalid_or_conflicting_flags_are_rejected() {
+        assert!(parse(&["list", "--buffer-minutes", "1441"]).is_err());
+        assert!(parse(&["list", "--online", "maybe"]).is_err());
+        assert!(parse(&["list", "--all", "--candidates"]).is_err());
+        assert!(parse(&["login", "--check", "--force"]).is_err());
+        assert!(parse(&["config", "reset"]).is_err());
+        assert!(parse(&["list", "--password", "x"]).is_err());
+        let cli = parse(&["list", "--proxy", "--no-proxy"]).unwrap();
+        let Some(Command::List(args)) = cli.command else {
+            panic!("expected list");
+        };
+        let mut config = Config::default();
+        config.network.system_proxy = true;
+        args.filter.apply(&mut config);
+        assert!(!config.network.system_proxy);
+    }
+
+    #[test]
+    fn global_flags_work_after_subcommand() {
+        let cli = parse(&["list", "--json", "-d", "x", "-q"]).unwrap();
+        assert!(cli.json && cli.quiet);
+        assert_eq!(cli.data_dir, Some(PathBuf::from("x")));
+    }
+}
