@@ -5,12 +5,12 @@
 
 ## 0. 30 秒速览
 
-- **项目**：东南大学讲座预约的 **Rust CLI 1.0.0**（edition 2024，GPL-3.0-only），交互式终端菜单；不是服务端，也不使用 Selenium。
-- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`version`（CLI 2.0 M1–M3，见 `docs/CLI_SPEC.md`）。预约不再二次确认：目标确定（指定名称/`--id`/勾选完成）后有余票即提交；非交互运行 `book` 必须加 `--yes`（仅单场），`--fast` 须配 `--yes`。
+- **项目**：东南大学讲座预约的 **Rust CLI 2.0.0**（edition 2024，GPL-3.0-only），交互 REPL + 参数化子命令；不是服务端，也不使用 Selenium。
+- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`ocr`/`doctor`/`completions`/`version`（CLI 2.0 M1–M4 已完成，见 `docs/CLI_SPEC.md`，含 §11 实施后调整）。预约不再二次确认：目标确定（指定名称/`--id`/勾选完成）后有余票即提交；非交互运行 `book` 必须加 `--yes`（仅单场），`--fast` 须配 `--yes`。
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **80 项**（54 单元 + 16 `tests/core.rs` + 10 `tests/cli.rs`；Linux 为 78 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **86 项**（57 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 84 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
@@ -23,7 +23,7 @@
 | 路径 | 内容 | 关键点 |
 | --- | --- | --- |
 | `src/main.rs` | 只调用 `cli::main()` 并按返回值退出 | 唯一可执行入口 |
-| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` 提示符/`/` 命令/历史/补全；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` login/logout/list/config；`book.rs` book；`wait.rs` watch/等待开放；`submit.rs` 唯一写路径（`LiveBackend`、`--fast` 回退、延迟复查）；`signal.rs` Ctrl+C 分阶段；`interactive.rs` 菜单与菜单预约流程；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
+| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` 提示符/`/` 命令/历史/补全；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` login/logout/list/config；`book.rs` book；`wait.rs` watch/等待开放；`submit.rs` 唯一写路径（`LiveBackend`、`--fast` 回退、延迟复查）；`signal.rs` Ctrl+C 分阶段；`diag.rs` doctor/ocr；`log.rs` -v/--log-file 与脱敏；`interactive.rs` 菜单与菜单预约流程；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
 | `src/auth.rs` | 统一认证 CAS：RSA 加密、短信二次认证、302 `service` 解析、Cookie 会话、`SchoolClient`、`SessionExpired` | 不写明文凭据；`checked_response` 识别会话失效 |
 | `src/api.rs` | `queryActivityList.do`、`queryMyActivityList.do`、`appiontCheck.do`、`vcode.do`、`addReservation.do` 的请求与解析 | 状态判定：可预约/未开放/预约已结束/名额已满/已预约/已取消 |
 | `src/domain.rs` | `Lecture`、`Preferences`、`conflicts`、`selected_conflicts`、`filter_lectures` | 纯逻辑，最好写单测 |
@@ -73,7 +73,7 @@ cargo build --release --locked
 - `--credentials-stdin`：仅从 stdin 读含 `card_number` / `password` 的 JSON，并强制内存会话；适合可信进程管道，避免密码进命令行/临时文件。
 - 主程序 `cargo run --release` 会真实操作学校系统（含预约写入）；未获用户同意不得运行，也不要用脚本驱动这个交互式 TUI。离线检查 REPL 可用 `-d target\<临时目录> --no-history` 启动，只看横幅/状态行/`Ctrl+C` 退出，不输入 `/list`、`/login`、`/book`。
 - 交互层新增提示一律走 `Prompt` trait；多选时 `Back` 不得提交。按用户 2026-10-29 要求已去掉提交前的二次确认，改为提交前打印 `submit_hint`；不要在没有用户要求时恢复或新增确认。
-- 子命令 `login`、`list`、`watch` 会真实登录/查询（只读）；`book` 会写学校数据（`--dry-run` 除外）。均仅在用户明确要求时运行，`book --yes` 绝不由 Agent 自行运行。`config`、`version`、`logout`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑。
+- 子命令 `login`、`list`、`watch` 会真实登录/查询（只读）；`book` 会写学校数据（`--dry-run` 除外）。均仅在用户明确要求时运行，`book --yes` 绝不由 Agent 自行运行。`config`、`version`、`logout`、`ocr`、`doctor`（不带 `--network`）、`completions`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑；`doctor --network` 会访问学校入口一次。
 - 入口 302 到 VPN 门户 = 网络/代理问题（按 `USER_GUIDE`、`docs/LINUX.md` 排查），不要循环重试。
 - 验证码错误可能只返回 `code=-1` 文案；不要多设备/多会话同时取码，服务端验证码会互相失效。
 
@@ -90,7 +90,7 @@ cargo build --release --locked
 - `config.json` 损坏时改名为 `config.json.invalid` 并重建默认值（`--config` 指定的 profile 损坏则直接报错、不改文件）。
 - 会话文件损坏时主程序改名为 `session.invalid.dpapi` 再重新登录——这是预期行为，不要"修复"。
 - Linux 配置 `~/.local/share/lecturereserve/config.json`（`XDG_DATA_HOME` 可覆盖），账号/Cookie 仅内存。
-- 日志与错误信息不得打印密码、Cookie、短信验证码。`docs/HTTP_PROTOCOL.md` 已声明不记录个人数据——维持该约定。
+- 日志与错误信息不得打印密码、Cookie、短信验证码。新增日志一律走 `cli::log::{verbose,debug}`（自动 `redact`）；重定向报错只报告目标域名，不带查询串。`docs/HTTP_PROTOCOL.md` 已声明不记录个人数据——维持该约定。
 
 ## 9. 文档与事实源
 

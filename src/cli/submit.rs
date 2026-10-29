@@ -2,6 +2,7 @@
 //! `book` come through [`submit`], which wraps [`run_batch`].
 use super::Ctx;
 use super::exit::{CliError, ErrorKind};
+use super::log;
 use super::session::{Session, sms};
 use super::signal::{self, Phase};
 use crate::{
@@ -56,12 +57,16 @@ impl LiveBackend<'_> {
     /// Captcha → OCR → `addReservation.do`.
     fn attempt(&mut self, lecture: &Lecture) -> SubmitOutcome {
         let image = match self.client.captcha() {
-            Ok(image) => image,
+            Ok(image) => {
+                log::verbose(format!("已获取验证码图片（{} 字节）", image.len()));
+                image
+            }
             Err(e) => return self.auth_or(e, |_| SubmitOutcome::Failed("验证码获取失败".into())),
         };
         let prediction = match self.ocr.recognize(&image) {
             Ok(s) => s,
             Err(_) => {
+                log::verbose("验证码识别结果不是四位数字");
                 self.ctx
                     .info("验证码未识别为四位数字，将在次数限制内刷新重试。");
                 std::thread::sleep(Duration::from_secs(1));
@@ -69,6 +74,7 @@ impl LiveBackend<'_> {
             }
         };
         let outcome = self.client.reserve(&lecture.id, &prediction);
+        log::verbose(format!("提交结果：{outcome:?}"));
         if matches!(outcome, SubmitOutcome::CaptchaRejected) {
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -94,8 +100,13 @@ impl Backend for LiveBackend<'_> {
     fn submit(&mut self, lecture: &Lecture) -> SubmitOutcome {
         self.ctx.info(format!("正在处理：{}", lecture.title));
         let fast = self.fast && !self.fell_back.contains(&lecture.id);
-        if !fast && let Err(e) = self.client.precheck(&lecture.id) {
+        if fast {
+            log::verbose("快速模式：跳过预约检查");
+        } else if let Err(e) = self.client.precheck(&lecture.id) {
+            log::verbose(format!("预约检查未通过：{e:#}"));
             return self.auth_or(e, |e| SubmitOutcome::Failed(e.to_string()));
+        } else {
+            log::verbose("预约检查通过");
         }
         let outcome = self.attempt(lecture);
         if fast

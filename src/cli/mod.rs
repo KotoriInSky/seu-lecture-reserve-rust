@@ -1,8 +1,10 @@
 //! Command-line entry: argument parsing, dispatch, output and exit codes.
 mod book;
 mod commands;
+mod diag;
 pub mod exit;
 mod interactive;
+mod log;
 pub mod output;
 mod prompt;
 mod repl;
@@ -15,7 +17,7 @@ use crate::config::{Config, Loaded, Store};
 use crate::schedule;
 use anyhow::Result;
 use chrono::NaiveTime;
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand};
 use exit::{CliError, ErrorKind};
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -53,6 +55,12 @@ pub struct Cli {
     /// 只保留错误与最终结果
     #[arg(short, long, global = true)]
     pub quiet: bool,
+    /// 显示步骤细节；-vv 显示时序与重试细节（均脱敏）
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+    /// 另把详细日志追加写入文件（自动脱敏；超过 5 MB 先改名为 .1）
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
     /// 禁止交互提示；需要输入或确认时直接报错
     #[arg(long, global = true)]
     pub no_input: bool,
@@ -82,8 +90,36 @@ pub enum Command {
     /// 查看或修改本地配置
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// 检查或离线测试 OCR
+    #[command(subcommand)]
+    Ocr(OcrCommand),
+    /// 环境自检；--network 时对学校入口做一次只读探测
+    Doctor {
+        /// 访问学校入口一次（只读），并检查已保存会话是否有效
+        #[arg(long)]
+        network: bool,
+    },
+    /// 输出 shell 补全脚本
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// 显示版本
     Version,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OcrCommand {
+    /// 显示三个 OCR 文件路径及是否存在
+    Path,
+    /// 加载模型、字符表与运行库，验证可用（不联网）
+    Check,
+    /// 对一张验证码图片做一次离线识别
+    Test {
+        /// 验证码图片（PNG/JPEG）
+        #[arg(long, value_name = "PATH")]
+        image: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -379,6 +415,7 @@ fn execute(cli: Cli) -> Result<()> {
     let skip_load = matches!(
         cli.command,
         Some(Command::Version)
+            | Some(Command::Completions { .. })
             | Some(Command::Config(
                 ConfigCommand::Path | ConfigCommand::Init { .. } | ConfigCommand::Migrate { .. }
             ))
@@ -392,12 +429,25 @@ fn execute(cli: Cli) -> Result<()> {
     } else {
         load(&store, !no_input && std::io::stdin().is_terminal())?
     };
+    // CLI flags win over `output.*`; logging must be ready before any request.
+    let output = &loaded.config.output;
+    let level = match (cli.verbose, output.verbosity) {
+        (0, crate::config::Verbosity::Verbose) => 1,
+        (0, crate::config::Verbosity::Debug) => 2,
+        (n, _) => n,
+    };
+    log::init(
+        level,
+        cli.log_file.as_deref().or(output.log_file.as_deref()),
+    )?;
+    let quiet =
+        cli.quiet || (cli.verbose == 0 && output.verbosity == crate::config::Verbosity::Quiet);
     let ctx = Ctx {
         writable: loaded.writable(),
         config: loaded.config,
         store,
         json: cli.json,
-        quiet: cli.quiet,
+        quiet,
         no_input,
         no_history: cli.no_history,
     };
@@ -421,6 +471,17 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Command::Watch(args)) => wait::watch(&ctx, &args, &mut slot),
         Some(Command::Book(args)) => book::book(&ctx, &args, &mut slot),
         Some(Command::Config(cmd)) => commands::config(&ctx, cmd),
+        Some(Command::Ocr(cmd)) => diag::ocr(&ctx, cmd),
+        Some(Command::Doctor { network }) => diag::doctor(&ctx, network),
+        Some(Command::Completions { shell }) => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "seu-lecture-reserve",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
     }
 }
 
@@ -570,6 +631,24 @@ mod tests {
         assert!(parse(&["watch", "--interval", "4s"]).is_err());
         assert!(parse(&["watch", "--until", "19:00", "--timeout", "5m"]).is_err());
         assert!(parse(&["watch", "--until", "7pm"]).is_err());
+    }
+
+    #[test]
+    fn m4_commands_parse() {
+        assert!(matches!(
+            parse(&["ocr", "test", "--image", "a.png"]).unwrap().command,
+            Some(Command::Ocr(OcrCommand::Test { .. }))
+        ));
+        assert!(parse(&["ocr", "test"]).is_err());
+        assert!(matches!(
+            parse(&["doctor", "--network"]).unwrap().command,
+            Some(Command::Doctor { network: true })
+        ));
+        assert!(parse(&["completions", "powershell"]).is_ok());
+        assert!(parse(&["completions", "cmd"]).is_err());
+        let cli = parse(&["list", "-vv", "--log-file", "x.log"]).unwrap();
+        assert_eq!(cli.verbose, 2);
+        assert_eq!(cli.log_file, Some(PathBuf::from("x.log")));
     }
 
     #[test]

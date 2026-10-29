@@ -2,7 +2,7 @@
 
 东南大学研究生讲座预约工具，支持筛选、多选、验证码识别和时间冲突检查。
 
-版本 `1.0.0`，自行编译使用。
+版本 `2.0.0`，自行编译使用。更新说明见 [CHANGELOG](CHANGELOG.md)。
 
 ## 编译
 
@@ -33,6 +33,7 @@ seu-lecture-reserve --help
 seu-lecture-reserve list --candidates
 seu-lecture-reserve book --title "完整讲座标题" --wait-open --dry-run
 seu-lecture-reserve config set filter.buffer_minutes 15
+seu-lecture-reserve doctor --network      # 遇到网络或登录问题先自检
 ```
 
 操作和筛选规则见 [使用指南](docs/USER_GUIDE.md)，逐屏菜单与子命令见 [CLI 使用说明](docs/CLI_USAGE.md)。

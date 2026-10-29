@@ -2,7 +2,7 @@
 
 本文只讲**怎么操作**：从启动、选菜单，到看到预约结果。编译方法见 [README](../README.md#编译)，筛选规则、存储位置和网络问题见 [使用指南](USER_GUIDE.md)，OCR 文件准备见 [OCR 模型配置](OCR_MODEL.md)。
 
-适用于当前开发版（2.0 开发中，已完成 M1–M3）。不带参数启动进入**交互模式**（`seu ▸` 提示符 + 菜单 + `/` 命令）；带子命令（`login`、`logout`、`list`、`config`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约可在交互菜单中完成，也可用 `book` 子命令；目标确定后有余票即直接提交，不再二次确认（脚本等非交互运行需加 `--yes`，仅限单场）；不提供定时任务、候补或并发预约。
+适用于 `seu-lecture-reserve` 2.0.0。不带参数启动进入**交互模式**（`seu ▸` 提示符 + 菜单 + `/` 命令）；带子命令（`login`、`logout`、`list`、`watch`、`book`、`config`、`ocr`、`doctor`、`completions`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约可在交互菜单中完成，也可用 `book` 子命令；目标确定后有余票即直接提交，不再二次确认（脚本等非交互运行需加 `--yes`，仅限单场）；不提供定时任务、候补或并发预约。
 
 ## 速查
 
@@ -73,7 +73,7 @@ seu ▸
 | `/ocr` | 配置 OCR 文件路径 |
 | `/status`、`/help [命令]`、`/clear`、`/version` | 状态、帮助、清屏、版本 |
 | `/quit`（或 `/exit`、`exit`） | 退出 |
-| `/doctor` | 后续版本提供 |
+| `/doctor [--network]`、`/ocr path\|check\|test --image <图片>` | 自检；OCR 检查与离线识别（`/ocr` 不带参数时配置路径） |
 
 按键：
 
@@ -341,7 +341,7 @@ seu-lecture-reserve config edit | init [--force] | reset (KEY | --all) | migrate
 | `--buffer-minutes <0-1440>` | `filter.buffer_minutes` |
 | `--proxy` / `--no-proxy` | `network.system_proxy` |
 
-参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`output.*` 目前仅保存，日志功能在后续里程碑接入。
+参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`output.verbosity`（`quiet`/`normal`/`verbose`/`debug`）与 `output.log_file` 在未给 `-q`/`-v`/`--log-file` 时生效。
 
 返回码：
 
@@ -392,3 +392,22 @@ seu-lecture-reserve book --id <ID> --wait-open --yes --fast --json
 - `--ocr-model`/`--ocr-charset`/`--ocr-runtime` 只用于本次；`--save` 写回筛选、代理与 `booking.*`，不写 OCR 路径和 `--id`。
 - 结束时输出每场结果和汇总：`完成：x 成功 / y 失败 / z 跳过 / w 待核实`。`--json` 输出 `{"results":[{id,title,status,status_text,reason}],"summary":{…}}`。
 - 从快捷方式或双击单独打开的窗口里运行子命令时，程序结束前会等待回车，避免窗口立即关闭。
+
+## 13. 自检、OCR、日志与补全
+
+```powershell
+seu-lecture-reserve doctor                 # 本地检查：数据目录、配置、DPAPI、凭据、会话、OCR、代理
+seu-lecture-reserve doctor --network       # 另外访问学校入口一次（只读）并检查已保存会话是否有效
+seu-lecture-reserve ocr path               # 三个 OCR 路径及是否存在
+seu-lecture-reserve ocr check              # 加载模型、字符表和运行库（不联网）
+seu-lecture-reserve ocr test --image captcha.png
+seu-lecture-reserve list -v                # 显示步骤细节；-vv 显示每次查询耗时与时钟偏差
+seu-lecture-reserve book --title "…" --wait-open --log-file .\seu.log
+seu-lecture-reserve completions powershell | Out-String | Invoke-Expression
+```
+
+- `doctor` 每项显示 `✓`/`!`/`✗` 和下一步建议；有失败项时返回码 1（学校入口失败为 4）。`--json` 输出 `{"ok":…,"checks":[{name,level,detail,hint}]}`。`--network` 会报告入口是正常跳到统一认证，还是被重定向到其他域名（网络门户、VPN、代理）。
+- `ocr test` 输出原始识别结果，并说明是否为提交时可用的四位数字；不会纠正或补零。
+- `-v`/`-vv` 输出到 stderr，`--log-file` 追加写文件（超过 5 MB 时先改名为 `.1`）；两者都会遮盖密码、Cookie、验证码、ticket 等字段，也不记录凭据内容。
+- `completions` 支持 `bash`、`zsh`、`fish`、`powershell`、`elvish`。
+

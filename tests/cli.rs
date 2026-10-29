@@ -225,3 +225,48 @@ fn book_refuses_before_network_without_confirmation_or_ocr() {
     let out = run(&dir.0, &["book", "--title", "甲", "--fast"]);
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn doctor_runs_offline_and_reports_json() {
+    let dir = TempDir::new();
+    let out = run(&dir.0, &["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let names: Vec<_> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(names.contains(&"数据目录".to_owned()));
+    assert!(names.contains(&"OCR".to_owned()));
+    assert!(!names.contains(&"学校入口".to_owned()));
+}
+
+#[test]
+fn ocr_commands_need_configuration() {
+    let dir = TempDir::new();
+    let path = run(&dir.0, &["ocr", "path", "--json"]);
+    assert_eq!(path.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&path.stdout).unwrap();
+    assert_eq!(v["model"]["exists"], false);
+    let check = run(&dir.0, &["ocr", "check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(stderr(&check).contains("OCR 尚未配置"));
+}
+
+#[test]
+fn completions_and_log_file() {
+    let dir = TempDir::new();
+    let out = run(&dir.0, &["completions", "powershell"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("seu-lecture-reserve"));
+    let log = dir.0.join("run.log");
+    let out = run(
+        &dir.0,
+        &["config", "show", "-vv", "--log-file", log.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(log.exists());
+}

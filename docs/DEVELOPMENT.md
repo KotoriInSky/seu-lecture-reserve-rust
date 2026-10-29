@@ -39,6 +39,8 @@ cargo run --locked --example check_connection
 | `src/cli/submit.rs` | 唯一写路径：`LiveBackend`（含 `--fast` 回退一次）、`run_batch`、待核实延迟复查、结果与退出码 |
 | `src/cli/wait.rs` | `watch` 与等待开放：请求预算、服务器时钟、状态变化输出 |
 | `src/cli/signal.rs` | `Ctrl+C` 分阶段处理：普通阶段退出、等待阶段停止、提交阶段当前场次核验后停止 |
+| `src/cli/diag.rs` | `doctor` 自检与 `ocr path/check/test` |
+| `src/cli/log.rs` | `-v`/`--log-file` 与脱敏 |
 | `src/schedule.rs` | 轮询节奏、服务器时钟估算、时长/时刻解析（纯函数） |
 | `src/cli/session.rs` | 凭据、会话与每条命令一次的重新认证；REPL 中跨命令复用 |
 | `src/cli/output.rs`、`src/cli/exit.rs` | JSON 输出、错误分类与退出码 |

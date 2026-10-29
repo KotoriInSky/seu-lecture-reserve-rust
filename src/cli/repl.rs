@@ -3,7 +3,10 @@ use super::exit::{self, ErrorKind};
 use super::interactive::{self, MenuAction};
 use super::prompt::Terminal;
 use super::session::Session;
-use super::{BookArgs, ConfigCommand, Ctx, ListArgs, LoginArgs, WatchArgs, book, commands, wait};
+use super::{
+    BookArgs, ConfigCommand, Ctx, ListArgs, LoginArgs, OcrCommand, WatchArgs, book, commands, diag,
+    wait,
+};
 use crate::storage;
 use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -52,10 +55,16 @@ enum ReplCommand {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
-    /// 配置 OCR 文件路径
-    Ocr,
-    /// 环境自检（后续版本）
-    Doctor,
+    /// 不带参数：配置 OCR 文件路径；或 /ocr path|check|test --image <图片>
+    Ocr {
+        #[command(subcommand)]
+        command: Option<OcrCommand>,
+    },
+    /// 环境自检；--network 时对学校入口做一次只读探测
+    Doctor {
+        #[arg(long)]
+        network: bool,
+    },
     /// 打开菜单
     Menu,
     /// 显示登录、代理与 OCR 状态
@@ -279,10 +288,13 @@ fn dispatch(ctx: &mut Ctx, slot: &mut Option<Session>, words: Vec<String>) -> Re
             reload(ctx)?;
             result?;
         }
-        ReplCommand::Ocr => interactive::run_action(ctx, &mut prompt, slot, MenuAction::Ocr)?,
-        ReplCommand::Doctor => {
-            println!("该命令将在后续版本提供。");
+        ReplCommand::Ocr { command: None } => {
+            interactive::run_action(ctx, &mut prompt, slot, MenuAction::Ocr)?
         }
+        ReplCommand::Ocr {
+            command: Some(command),
+        } => diag::ocr(ctx, command)?,
+        ReplCommand::Doctor { network } => diag::doctor(ctx, network)?,
         ReplCommand::Menu => interactive::run_menu(ctx, &mut prompt, slot)?,
         ReplCommand::Status => println!("{}", status_line(ctx, slot)),
         ReplCommand::Help { command: None } => help(),

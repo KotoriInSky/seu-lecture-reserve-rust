@@ -128,6 +128,12 @@ pub fn list(ctx: &Ctx, args: &ListArgs, slot: &mut Option<Session>) -> Result<()
     ctx.info("正在读取讲座……");
     let listing = session.read(ctx, |c| c.lectures())?;
     let booked = session.read(ctx, |c| c.bookings())?;
+    super::log::verbose(format!(
+        "读取到 {} 场讲座、{} 条预约记录；服务器时间 {}",
+        listing.lectures.len(),
+        booked.len(),
+        listing.server_time.format("%H:%M:%S")
+    ));
     session.client.save_session()?;
     let shown = if args.candidates {
         filter_lectures(

@@ -69,8 +69,67 @@ pub fn checked_response(response: Response) -> Result<Response> {
         response.url().host_str() == Some("ehall.seu.edu.cn"),
         "登录会话已失效或请求进入网络门户，请重新认证"
     );
+    if status.is_redirection() {
+        // Only the host is reported: query strings may carry tickets.
+        let target = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|l| response.url().join(l).ok())
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "未知地址".into());
+        bail!(
+            "学校接口返回 HTTP {}（重定向到 {target}），通常是网络门户、VPN 或代理拦截",
+            status.as_u16()
+        );
+    }
     ensure!(status.is_success(), "学校接口返回 HTTP {}", status.as_u16());
     Ok(response)
+}
+
+/// Where the business entry sends an anonymous visitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryProbe {
+    /// Redirect to the unified authentication page: the normal state.
+    Auth,
+    /// The entry page itself loaded (cookies already valid).
+    Open,
+    /// Redirected somewhere else, e.g. a VPN or captive portal.
+    Portal(String),
+    Unexpected(u16),
+}
+
+pub fn classify_entry(status: u16, location: Option<&url::Url>) -> EntryProbe {
+    match (status, location) {
+        (200..=299, _) => EntryProbe::Open,
+        (300..=399, Some(url)) if url.host_str() == Some("auth.seu.edu.cn") => EntryProbe::Auth,
+        (300..=399, Some(url)) => {
+            EntryProbe::Portal(url.host_str().unwrap_or("未知地址").to_owned())
+        }
+        (code, _) => EntryProbe::Unexpected(code),
+    }
+}
+
+/// One read-only request to the entry page, without cookies or redirects.
+pub fn probe_entry(use_system_proxy: bool) -> Result<EntryProbe> {
+    let mut builder = Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    let response = send(builder.build()?.get(ENTRY))?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|l| response.url().join(l).ok());
+    Ok(classify_entry(
+        response.status().as_u16(),
+        location.as_ref(),
+    ))
 }
 
 pub fn send(request: reqwest::blocking::RequestBuilder) -> Result<Response> {
@@ -304,6 +363,20 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn entry_probe_distinguishes_auth_from_portal() {
+        let auth = url::Url::parse("https://auth.seu.edu.cn/dist/#/dist/main/login").unwrap();
+        let portal = url::Url::parse("https://vpn.example.edu/portal?x=1").unwrap();
+        assert_eq!(classify_entry(302, Some(&auth)), EntryProbe::Auth);
+        assert_eq!(
+            classify_entry(307, Some(&portal)),
+            EntryProbe::Portal("vpn.example.edu".into())
+        );
+        assert_eq!(classify_entry(200, None), EntryProbe::Open);
+        assert_eq!(classify_entry(502, None), EntryProbe::Unexpected(502));
+        assert_eq!(classify_entry(302, None), EntryProbe::Unexpected(302));
     }
 
     #[test]

@@ -116,6 +116,7 @@ impl Session {
     }
     pub fn login(&mut self, ctx: &Ctx) -> Result<()> {
         let credentials = self.credentials(ctx)?.clone();
+        super::log::verbose("正在登录统一认证");
         self.client.clear_session()?;
         self.client
             .login(&credentials, || sms(ctx))
@@ -125,6 +126,7 @@ impl Session {
         let result = match read(&self.client) {
             Err(error) if !self.renewed && error.downcast_ref::<SessionExpired>().is_some() => {
                 self.renewed = true;
+                super::log::verbose("会话已失效，本条命令内重新登录一次");
                 self.login(ctx)?;
                 read(&self.client)
             }

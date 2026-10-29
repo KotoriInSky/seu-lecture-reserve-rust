@@ -2,7 +2,7 @@
 use super::exit::{CliError, ErrorKind};
 use super::session::Session;
 use super::signal::{self, Phase};
-use super::{Ctx, WatchArgs, commands, output};
+use super::{Ctx, WatchArgs, commands, log, output};
 use crate::{
     api::{Availability, Listing},
     domain::{Lecture, matches_preferences},
@@ -41,7 +41,14 @@ impl<'a> Poller<'a> {
         self.requests += 1;
         let sent = Utc::now();
         let listing = self.session.read(self.ctx, |c| c.lectures())?;
-        self.clock = ServerClock::sync(listing.server_time, sent, Utc::now());
+        let received = Utc::now();
+        self.clock = ServerClock::sync(listing.server_time, sent, received);
+        log::debug(format!(
+            "查询讲座列表 #{} 用时 {}ms，服务器时钟偏差 {:+}ms",
+            self.requests,
+            (received - sent).num_milliseconds(),
+            self.clock.offset().num_milliseconds()
+        ));
         Ok(listing)
     }
 }
@@ -240,6 +247,7 @@ pub fn wait_for_open(
                 },
             ));
         }
+        log::debug(format!("{}ms 后再次查询", delay.as_millis()));
         if !signal::sleep(delay) {
             return Ok((listing, WaitEnd::Stopped));
         }
