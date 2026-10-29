@@ -14,6 +14,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// One entry of the popup under the input box.
@@ -267,9 +268,7 @@ pub enum Row {
     Footer(String),
 }
 impl Row {
-    pub fn text(&self) -> String {
-        self.plain()
-    }
+    #[cfg(test)]
     pub fn plain(&self) -> String {
         match self {
             Row::Border(s) | Row::Footer(s) => s.clone(),
@@ -417,21 +416,38 @@ pub enum ReadResult {
     Eof,
 }
 
-/// Screen lines taken by rows drawn earlier, at the terminal's current
-/// width: a row wider than the terminal (e.g. after a resize) wraps.
-pub fn screen_lines(widths: &[usize], cols: usize) -> u16 {
-    let cols = cols.max(1);
-    widths
-        .iter()
-        .map(|w| w.max(&1).div_ceil(cols))
-        .sum::<usize>() as u16
+static REGION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Give the whole screen back to scrolling. Safe to call from any exit path,
+/// including the Ctrl+C handler; does nothing if no region is set.
+pub fn restore_terminal() {
+    if REGION_ACTIVE.swap(false, Ordering::SeqCst) {
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[r");
+        let _ = out.flush();
+    }
 }
 
+/// How many lines the content must scroll so `need` bottom rows can be
+/// reserved while the next output line (`content_row`) stays visible.
+pub fn scroll_needed(rows: u16, reserved: u16, need: u16, content_row: u16) -> u16 {
+    if need <= reserved {
+        return 0;
+    }
+    let region_end = rows.saturating_sub(need); // first reserved row after growing
+    (content_row + 1).saturating_sub(region_end)
+}
+
+/// The prompt block pinned to the bottom rows. Everything above is a
+/// terminal scroll region (DECSTBM), so command output scrolls there while
+/// the box and footer stay put.
 pub struct Editor {
     pub state: State,
     pub color: bool,
-    /// Display widths of the drawn rows above the cursor row.
-    above: Vec<usize>,
+    /// Bottom rows currently reserved for the block.
+    reserved: u16,
+    /// Where the next line of normal output goes (column, row).
+    content: (u16, u16),
 }
 impl Editor {
     pub fn new(history: Vec<String>, color: bool) -> Self {
@@ -441,23 +457,9 @@ impl Editor {
                 ..State::default()
             },
             color,
-            above: Vec::new(),
+            reserved: 0,
+            content: (0, 0),
         }
-    }
-
-    fn erase(&mut self, out: &mut impl Write) -> io::Result<()> {
-        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
-        let up = screen_lines(&self.above, cols);
-        if up > 0 {
-            queue!(out, cursor::MoveUp(up))?;
-        }
-        queue!(
-            out,
-            cursor::MoveToColumn(0),
-            Clear(ClearType::FromCursorDown)
-        )?;
-        self.above.clear();
-        Ok(())
     }
 
     fn dim(&self, out: &mut impl Write, s: &str) -> io::Result<()> {
@@ -474,16 +476,15 @@ impl Editor {
     }
 
     fn paint(&self, out: &mut impl Write, row: &Row) -> io::Result<()> {
-        let dim = |out: &mut _, s: &str| self.dim(out, s);
         match row {
-            Row::Border(s) | Row::Footer(s) => dim(out, s),
+            Row::Border(s) | Row::Footer(s) => self.dim(out, s),
             Row::Input {
                 prefix,
                 text,
                 suffix,
             } => {
                 let (edge, mark) = prefix.split_at(prefix.len() - PROMPT_MARK.len());
-                dim(out, edge)?;
+                self.dim(out, edge)?;
                 if self.color {
                     queue!(
                         out,
@@ -495,7 +496,7 @@ impl Editor {
                     queue!(out, Print(mark))?;
                 }
                 queue!(out, Print(text))?;
-                dim(out, suffix)
+                self.dim(out, suffix)
             }
             Row::Popup { text, selected } => {
                 if *selected && self.color {
@@ -510,59 +511,106 @@ impl Editor {
                 } else if *selected {
                     queue!(out, Print(text))
                 } else {
-                    dim(out, text)
+                    self.dim(out, text)
                 }
             }
         }
     }
 
-    fn draw(&mut self, assist: &dyn Assist, status: &str) -> io::Result<()> {
-        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
-        let frame = layout(&self.state, assist, status, cols);
-        let mut out = io::stdout().lock();
-        self.erase(&mut out)?;
-        for (i, row) in frame.rows.iter().enumerate() {
-            if i > 0 {
-                queue!(out, Print("\r\n"))?;
+    /// Reserve `need` bottom rows: scroll content up first if it would be
+    /// covered, then shrink the scroll region to the rows above.
+    fn reserve(&mut self, out: &mut impl Write, need: u16, rows: u16) -> io::Result<()> {
+        let need = need.min(rows.saturating_sub(1));
+        let scroll = scroll_needed(rows, self.reserved, need, self.content.1);
+        if scroll > 0 {
+            let last = rows.saturating_sub(self.reserved).saturating_sub(1);
+            queue!(out, cursor::MoveTo(0, last))?;
+            for _ in 0..scroll {
+                queue!(out, Print("\n"))?;
             }
+            self.content.1 = self.content.1.saturating_sub(scroll);
+        }
+        // DECSTBM is 1-based and homes the cursor; the caller repositions it.
+        write!(out, "\x1b[1;{}r", rows - need)?;
+        REGION_ACTIVE.store(true, Ordering::SeqCst);
+        // Rows given back to the region still show the old block.
+        let clear_from = rows - need.max(self.reserved).min(rows);
+        queue!(
+            out,
+            cursor::MoveTo(0, clear_from),
+            Clear(ClearType::FromCursorDown)
+        )?;
+        self.reserved = need;
+        Ok(())
+    }
+
+    fn render(&mut self, frame: &Frame, cursor_in_box: bool) -> io::Result<()> {
+        let (_, rows) = terminal::size().unwrap_or((80, 24));
+        let mut out = io::stdout().lock();
+        self.reserve(&mut out, frame.rows.len() as u16, rows)?;
+        let top = rows - self.reserved;
+        for (i, row) in frame.rows.iter().take(self.reserved as usize).enumerate() {
+            queue!(out, cursor::MoveTo(0, top + i as u16))?;
             self.paint(&mut out, row)?;
         }
-        let up = (frame.rows.len() - 1 - frame.cursor.0) as u16;
-        if up > 0 {
-            queue!(out, cursor::MoveUp(up))?;
+        if cursor_in_box {
+            queue!(
+                out,
+                cursor::MoveTo(frame.cursor.1 as u16, top + frame.cursor.0 as u16)
+            )?;
+        } else {
+            queue!(out, cursor::MoveTo(self.content.0, self.content.1))?;
         }
-        queue!(out, cursor::MoveToColumn(frame.cursor.1 as u16))?;
-        self.above = frame.rows[..frame.cursor.0]
-            .iter()
-            .map(|r| width(&r.text()))
-            .collect();
         out.flush()
     }
 
-    /// Replace the block with a one-line echo of what was entered.
-    fn finish(&mut self, echo: Option<&str>) -> io::Result<()> {
-        let mut out = io::stdout().lock();
-        self.erase(&mut out)?;
-        if let Some(line) = echo {
-            if self.color {
-                queue!(
-                    out,
-                    SetForegroundColor(Color::Cyan),
-                    Print(PROMPT_MARK),
-                    ResetColor
-                )?;
-            } else {
-                queue!(out, Print(PROMPT_MARK))?;
+    fn draw(&mut self, assist: &dyn Assist, status: &str) -> io::Result<()> {
+        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
+        let frame = layout(&self.state, assist, status, cols);
+        self.render(&frame, true)
+    }
+
+    /// Leave the box idle at the bottom, write `echo` into the content area
+    /// and park the cursor there for the command's output.
+    fn finish(&mut self, echo: Option<&str>, status: &str, busy: bool) -> io::Result<()> {
+        {
+            let mut out = io::stdout().lock();
+            queue!(out, cursor::MoveTo(self.content.0, self.content.1))?;
+            if let Some(line) = echo {
+                if self.color {
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Cyan),
+                        Print(PROMPT_MARK),
+                        ResetColor
+                    )?;
+                } else {
+                    queue!(out, Print(PROMPT_MARK))?;
+                }
+                queue!(out, Print(line), Print("\r\n"))?;
             }
-            queue!(out, Print(line), Print("\r\n"))?;
+            out.flush()?;
         }
-        out.flush()
+        if let Ok(pos) = cursor::position() {
+            self.content = pos;
+        }
+        let cols = terminal::size().map(|(c, _)| c as usize).unwrap_or(80);
+        let idle = State::default();
+        let footer = if busy {
+            "执行中 · 输出在上方滚动"
+        } else {
+            ""
+        };
+        let frame = layout(&idle, &Fixed(footer), status, cols);
+        self.render(&frame, false)
     }
 
     pub fn read_line(&mut self, assist: &dyn Assist, status: &str) -> io::Result<ReadResult> {
         self.state.reset();
+        if let Ok(pos) = cursor::position() {
+            self.content = if pos.0 == 0 { pos } else { (0, pos.1 + 1) };
+        }
         let _raw = RawGuard::enter()?;
-        self.above.clear();
         self.draw(assist, status)?;
         loop {
             let action = match event::read()? {
@@ -571,30 +619,67 @@ impl Editor {
                     self.state.insert(&text.replace(['\r', '\n'], " "));
                     Action::Continue
                 }
-                Event::Resize(..) => Action::Continue,
+                Event::Resize(..) => {
+                    // Start over on the new size: whole-screen region, then reserve again.
+                    self.reserved = 0;
+                    write!(io::stdout(), "\x1b[r")?;
+                    Action::Continue
+                }
                 _ => continue,
             };
             match action {
                 Action::Continue => self.draw(assist, status)?,
                 Action::ClearScreen => {
                     crossterm::execute!(io::stdout(), Clear(ClearType::All), cursor::MoveTo(0, 0))?;
-                    self.above.clear();
+                    self.content = (0, 0);
                     self.draw(assist, status)?;
                 }
                 Action::Submit(line) => {
-                    self.finish(Some(&line))?;
+                    self.finish(Some(&line), status, true)?;
                     return Ok(ReadResult::Line(line));
                 }
                 Action::Interrupt => {
-                    self.finish(None)?;
+                    self.finish(None, status, false)?;
                     return Ok(ReadResult::Interrupted);
                 }
                 Action::Eof => {
-                    self.finish(None)?;
+                    self.finish(None, status, false)?;
                     return Ok(ReadResult::Eof);
                 }
             }
         }
+    }
+
+    /// Remove the block and restore normal scrolling.
+    pub fn close(&mut self) {
+        restore_terminal();
+        if self.reserved > 0 {
+            let (_, rows) = terminal::size().unwrap_or((80, 24));
+            let mut out = io::stdout();
+            let _ = crossterm::execute!(
+                out,
+                cursor::MoveTo(0, rows - self.reserved),
+                Clear(ClearType::FromCursorDown),
+                cursor::MoveTo(self.content.0, self.content.1)
+            );
+            self.reserved = 0;
+        }
+    }
+}
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Footer-only assist for the idle block shown while a command runs.
+struct Fixed(&'static str);
+impl Assist for Fixed {
+    fn suggest(&self, before: &str) -> (usize, Vec<Suggestion>) {
+        (before.len(), vec![])
+    }
+    fn footer(&self, _: &str) -> String {
+        self.0.into()
     }
 }
 
@@ -747,10 +832,15 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_rows_count_as_several_screen_lines() {
-        assert_eq!(screen_lines(&[131], 59), 3);
-        assert_eq!(screen_lines(&[58, 0], 59), 2);
-        assert_eq!(screen_lines(&[], 59), 0);
+    fn content_scrolls_only_when_the_block_would_cover_it() {
+        // 30 rows, output ends near the top: plenty of room, no scroll.
+        assert_eq!(scroll_needed(30, 0, 5, 3), 0);
+        // Output reaches the bottom: scroll exactly enough to keep it visible.
+        assert_eq!(scroll_needed(30, 0, 5, 29), 5);
+        // Popup grows the block from 5 to 9 rows under a full region.
+        assert_eq!(scroll_needed(30, 5, 9, 24), 4);
+        // Shrinking never scrolls.
+        assert_eq!(scroll_needed(30, 9, 5, 20), 0);
     }
 
     #[test]

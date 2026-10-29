@@ -535,6 +535,7 @@ pub fn main() -> i32 {
             kind.code()
         }
     };
+    tui::restore_terminal();
     if one_shot {
         pause_if_console_owned();
     }

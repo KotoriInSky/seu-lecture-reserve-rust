@@ -557,6 +557,18 @@ pub fn format_history(lines: &[String]) -> String {
 
 const MAX_HISTORY: usize = 500;
 
+/// The boxed prompt needs ANSI scroll regions; old consoles fall back.
+fn ansi_ok() -> bool {
+    #[cfg(windows)]
+    {
+        crossterm::ansi_support::supports_ansi()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 enum Read {
     Line(String),
     Interrupted,
@@ -574,6 +586,7 @@ impl Reader {
             && std::env::var_os("NO_COLOR").is_none()
             && ctx.config.output.color != crate::config::Color::Never;
         let boxed = std::io::stdout().is_terminal()
+            && ansi_ok()
             && std::env::var("TERM").map_or(true, |t| t != "dumb")
             && crossterm::terminal::size().is_ok_and(|(w, _)| w >= 40)
             && ctx.config.ui.get("prompt").and_then(|v| v.as_str()) != Some("simple");
@@ -639,6 +652,11 @@ impl Reader {
             Self::Simple(editor) => {
                 let _ = editor.add_history_entry(line);
             }
+        }
+    }
+    fn close(&mut self) {
+        if let Self::Boxed(editor, _) = self {
+            editor.close();
         }
     }
     fn save(&mut self, path: &std::path::Path) -> Result<()> {
@@ -757,6 +775,7 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
             println!("\n{}", status_line(&ctx, &slot));
         }
     }
+    reader.close();
     if let Some(path) = &history
         && let Err(e) = reader.save(path)
     {

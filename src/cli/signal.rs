@@ -32,6 +32,8 @@ pub fn install() {
             }
         }
         _ => {
+            // Never leave the terminal confined to a scroll region.
+            super::tui::restore_terminal();
             eprintln!("\n已取消。");
             std::process::exit(2);
         }

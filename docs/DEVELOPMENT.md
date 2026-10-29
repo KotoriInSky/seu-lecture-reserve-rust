@@ -33,7 +33,7 @@ cargo run --locked --example check_connection
 | `src/cli/mod.rs` | clap 参数定义、全局上下文与分发 |
 | `src/cli/commands.rs` | `login`/`logout`/`list`/`config` 子命令 |
 | `src/cli/repl.rs` | REPL 循环、`/` 命令解析、历史文件、补全数据；选择输入框或 rustyline 单行模式 |
-| `src/cli/tui.rs` | 仿 Claude Code 的输入框：编辑状态与按键（纯函数）、布局（纯函数）、crossterm 原地重绘 |
+| `src/cli/tui.rs` | 仿 Claude Code 的输入框：编辑状态与按键（纯函数）、布局（纯函数）；底部固定行 + DECSTBM 滚动区域，`restore_terminal` 在所有退出路径恢复整屏滚动 |
 | `src/cli/prompt.rs` | `Prompt` 抽象：`Esc`/`Ctrl+C` → `Step::Back`；测试用脚本化实现 |
 | `src/cli/interactive.rs` | 菜单、偏好/OCR 编辑、讲座多选、菜单预约流程 |
 | `src/cli/book.rs` | `book` 子命令：目标解析、等待、演练、确认 |
