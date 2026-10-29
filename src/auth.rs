@@ -20,9 +20,26 @@ impl std::fmt::Display for SessionExpired {
 }
 impl std::error::Error for SessionExpired {}
 
+const VPN_HOST: &str = "vpn.seu.edu.cn";
+
 fn school_url(url: &url::Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && matches!(url.host_str(), Some("ehall.seu.edu.cn" | "auth.seu.edu.cn"))
+}
+
+/// Hosts a login redirect chain may pass through: the business site, the
+/// unified authentication, and the school VPN gateway that fronts it.
+fn login_chain_url(url: &url::Url) -> bool {
+    school_url(url)
+        || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some(VPN_HOST))
+}
+
+fn redirect_target(response: &Response) -> Option<url::Url> {
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|l| response.url().join(l).ok())
 }
 
 pub fn service_from_login_url(url: &url::Url) -> Result<String> {
@@ -41,8 +58,8 @@ pub fn service_from_login_url(url: &url::Url) -> Result<String> {
         .context("认证页缺少 service 参数")?;
     let target = url::Url::parse(&service)?;
     ensure!(
-        school_url(&target) && target.host_str() == Some("ehall.seu.edu.cn"),
-        "认证 service 不属于学校办事大厅"
+        login_chain_url(&target) && target.host_str() != Some("auth.seu.edu.cn"),
+        "认证 service 不属于学校办事大厅或学校 VPN"
     );
     Ok(service)
 }
@@ -70,12 +87,13 @@ pub fn checked_response(response: Response) -> Result<Response> {
         "登录会话已失效或请求进入网络门户，请重新认证"
     );
     if status.is_redirection() {
+        let target = redirect_target(&response);
+        // Being sent to the school VPN gateway means the session is gone.
+        if target.as_ref().and_then(|u| u.host_str()) == Some(VPN_HOST) {
+            return Err(SessionExpired.into());
+        }
         // Only the host is reported: query strings may carry tickets.
-        let target = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|l| response.url().join(l).ok())
+        let target = target
             .and_then(|u| u.host_str().map(str::to_owned))
             .unwrap_or_else(|| "未知地址".into());
         bail!(
@@ -102,7 +120,10 @@ pub enum EntryProbe {
 pub fn classify_entry(status: u16, location: Option<&url::Url>) -> EntryProbe {
     match (status, location) {
         (200..=299, _) => EntryProbe::Open,
-        (300..=399, Some(url)) if url.host_str() == Some("auth.seu.edu.cn") => EntryProbe::Auth,
+        // The VPN gateway leads to the same unified authentication.
+        (300..=399, Some(url)) if matches!(url.host_str(), Some("auth.seu.edu.cn" | VPN_HOST)) => {
+            EntryProbe::Auth
+        }
         (300..=399, Some(url)) => {
             EntryProbe::Portal(url.host_str().unwrap_or("未知地址").to_owned())
         }
@@ -241,25 +262,69 @@ impl SchoolClient {
             .context("统一认证返回了无法识别的数据")
     }
 
+    /// Walk the entry redirects (possibly via the VPN gateway) to the unified
+    /// authentication page and return its `service`; `None` if already signed in.
+    fn login_service(&self) -> Result<Option<String>> {
+        let mut url = url::Url::parse(ENTRY)?;
+        for _ in 0..8 {
+            let response = send(self.login_http.get(url.clone()))?;
+            if response.status().is_success() {
+                ensure!(
+                    url.host_str() == Some("ehall.seu.edu.cn"),
+                    "学校登录入口停在 {}，未进入统一认证页",
+                    url.host_str().unwrap_or("未知地址")
+                );
+                return Ok(None);
+            }
+            let next = redirect_target(&response).context("学校登录入口没有返回认证重定向")?;
+            if next.host_str() == Some("auth.seu.edu.cn") {
+                return service_from_login_url(&next).map(Some);
+            }
+            ensure!(
+                login_chain_url(&next),
+                "学校登录入口被重定向到 {}，可能是网络门户或代理拦截",
+                next.host_str().unwrap_or("未知地址")
+            );
+            url = next;
+        }
+        bail!("学校登录入口重定向次数过多")
+    }
+
+    /// Follow a post-login redirect chain so every hop (VPN gateway included)
+    /// can set its cookies; returns the page it finally lands on.
+    fn follow_login_chain(&self, start: url::Url) -> Result<url::Url> {
+        let mut url = start;
+        for _ in 0..10 {
+            let response = send(self.login_http.get(url.clone()))?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(url);
+            }
+            ensure!(
+                status.is_redirection(),
+                "统一认证回跳返回 HTTP {}",
+                status.as_u16()
+            );
+            let next = redirect_target(&response).context("统一认证回跳缺少地址")?;
+            ensure!(
+                login_chain_url(&next),
+                "统一认证回跳到 {}，不属于学校",
+                next.host_str().unwrap_or("未知地址")
+            );
+            url = next;
+        }
+        bail!("统一认证回跳次数过多")
+    }
+
     pub fn login(
         &self,
         credentials: &Credentials,
         mut read_sms: impl FnMut() -> Result<String>,
     ) -> Result<()> {
-        let response = send(self.login_http.get(ENTRY))?;
-        let service = if response.url().host_str() == Some("ehall.seu.edu.cn")
-            && response.status().is_success()
-        {
+        let Some(service) = self.login_service()? else {
             // Authentication still needs verification through the business API by caller.
             self.save_session()?;
             return Ok(());
-        } else {
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .context("学校登录入口没有返回认证重定向")?
-                .to_str()?;
-            service_from_login_url(&response.url().join(location)?)?
         };
         let mut sms = String::new();
         for attempt in 0..2 {
@@ -289,10 +354,13 @@ impl SchoolClient {
                         school_url(&url::Url::parse(&decoded)?),
                         "认证回跳地址不属于学校"
                     );
-                    checked_response(send(
-                        self.http
-                            .get(format!("{AUTH}loginRedirect?redirectUrl={encoded}")),
-                    )?)?;
+                    let landed = self.follow_login_chain(url::Url::parse(&format!(
+                        "{AUTH}loginRedirect?redirectUrl={encoded}"
+                    ))?)?;
+                    ensure!(
+                        landed.host_str() != Some("auth.seu.edu.cn"),
+                        "统一认证回跳后仍停留在认证页，请稍后重试"
+                    );
                     self.save_session()?;
                     return Ok(());
                 }
@@ -370,6 +438,8 @@ mod tests {
         let auth = url::Url::parse("https://auth.seu.edu.cn/dist/#/dist/main/login").unwrap();
         let portal = url::Url::parse("https://vpn.example.edu/portal?x=1").unwrap();
         assert_eq!(classify_entry(302, Some(&auth)), EntryProbe::Auth);
+        let vpn = url::Url::parse("https://vpn.seu.edu.cn/login?cas_login=true").unwrap();
+        assert_eq!(classify_entry(307, Some(&vpn)), EntryProbe::Auth);
         assert_eq!(
             classify_entry(307, Some(&portal)),
             EntryProbe::Portal("vpn.example.edu".into())
@@ -388,6 +458,19 @@ mod tests {
         );
         let u = url::Url::parse(
             "https://auth.seu.edu.cn/dist/#/main/login?service=https%3A%2F%2Fevil.example%2F",
+        )
+        .unwrap();
+        assert!(service_from_login_url(&u).is_err());
+        let u = url::Url::parse(
+            "https://auth.seu.edu.cn/dist/#/dist/main/login?service=https%3A%2F%2Fvpn.seu.edu.cn%2Flogin%3Fcas_login%3Dtrue",
+        )
+        .unwrap();
+        assert_eq!(
+            service_from_login_url(&u).unwrap(),
+            "https://vpn.seu.edu.cn/login?cas_login=true"
+        );
+        let u = url::Url::parse(
+            "https://auth.seu.edu.cn/dist/#/main/login?service=https%3A%2F%2Fauth.seu.edu.cn%2F",
         )
         .unwrap();
         assert!(service_from_login_url(&u).is_err());

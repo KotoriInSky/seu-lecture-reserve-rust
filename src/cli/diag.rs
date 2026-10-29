@@ -203,7 +203,11 @@ fn local_checks(ctx: &Ctx) -> Vec<Check> {
 fn network_checks(ctx: &Ctx) -> Vec<Check> {
     let proxy = ctx.config.network.system_proxy;
     let mut checks = vec![match probe_entry(proxy) {
-        Ok(EntryProbe::Auth) => check("学校入口", Level::Ok, "正常重定向到统一认证"),
+        Ok(EntryProbe::Auth) => check(
+            "学校入口",
+            Level::Ok,
+            "正常重定向到统一认证（可能经由 vpn.seu.edu.cn）",
+        ),
         Ok(EntryProbe::Open) => check("学校入口", Level::Ok, "入口页可直接访问"),
         Ok(EntryProbe::Portal(host)) => {
             check("学校入口", Level::Fail, format!("被重定向到 {host}"))
