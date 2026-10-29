@@ -2,13 +2,14 @@
 //! so `Esc` returns one level up and never submits anything.
 use super::commands;
 use super::prompt::{Prompt, Step, next};
-use super::session::{Session, credentials, sms};
+use super::session::{Session, credentials};
+use super::submit::{self, SubmitOptions};
+use super::wait::{WaitEnd, targets, wait_for_open};
 use super::{Ctx, output};
 use crate::{
-    auth::{SchoolClient, SessionExpired},
-    batch::{Backend, BatchOptions, ItemStatus, SubmitOutcome, run_batch},
-    config::{Config, Credentials, OcrPaths},
-    domain::{Lecture, filter_lectures, selected_conflicts},
+    api::Availability,
+    config::{Config, OcrPaths},
+    domain::{Lecture, filter_lectures, matches_preferences, selected_conflicts},
     ocr::Ocr,
     storage,
 };
@@ -214,60 +215,6 @@ pub fn confirm_submit(prompt: &mut impl Prompt, count: usize) -> Result<bool> {
     ))
 }
 
-struct LiveBackend<'a> {
-    ctx: &'a Ctx,
-    client: &'a SchoolClient,
-    credentials: &'a Credentials,
-    ocr: &'a mut Ocr,
-}
-impl Backend for LiveBackend<'_> {
-    fn bookings(&mut self) -> Result<Vec<Lecture>> {
-        self.client.bookings()
-    }
-    fn reauthenticate(&mut self) -> Result<()> {
-        println!("会话已失效，正在重新认证。");
-        self.client.clear_session()?;
-        let ctx = self.ctx;
-        self.client.login(self.credentials, || sms(ctx))
-    }
-    fn is_auth_error(&self, error: &anyhow::Error) -> bool {
-        error.downcast_ref::<SessionExpired>().is_some()
-    }
-    fn submit(&mut self, lecture: &Lecture) -> SubmitOutcome {
-        println!("正在处理：{}", lecture.title);
-        if let Err(e) = self.client.precheck(&lecture.id) {
-            return if self.is_auth_error(&e) {
-                SubmitOutcome::AuthExpired
-            } else {
-                SubmitOutcome::Failed(e.to_string())
-            };
-        }
-        let image = match self.client.captcha() {
-            Ok(image) => image,
-            Err(e) => {
-                return if self.is_auth_error(&e) {
-                    SubmitOutcome::AuthExpired
-                } else {
-                    SubmitOutcome::Failed("验证码获取失败".into())
-                };
-            }
-        };
-        let prediction = match self.ocr.recognize(&image) {
-            Ok(s) => s,
-            Err(_) => {
-                println!("验证码未识别为四位数字，将在次数限制内刷新重试。");
-                std::thread::sleep(Duration::from_secs(1));
-                return SubmitOutcome::CaptchaRejected;
-            }
-        };
-        let outcome = self.client.reserve(&lecture.id, &prediction);
-        if matches!(outcome, SubmitOutcome::CaptchaRejected) {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        outcome
-    }
-}
-
 pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>) -> Result<()> {
     match prompt.confirm("修改上次的筛选偏好？", false)? {
         Step::Back => return Ok(()),
@@ -297,52 +244,27 @@ pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>)
     output::print_lectures(&listing, &listing.lectures);
     let mut candidates = filter_lectures(&listing.lectures, &preferences, &booked, buffer_minutes)?;
     if candidates.is_empty() && !preferences.titles.is_empty() {
-        let waiting = listing.lectures.iter().any(|l| {
-            preferences.titles.contains(&l.title)
-                && listing
-                    .statuses
-                    .get(&l.id)
-                    .is_some_and(|s| s.starts_with("未开放"))
-        });
-        if waiting {
-            println!(
-                "目标讲座尚未开放，程序会保持登录并每 5 秒刷新一次状态，最多等待 30 分钟；按 Ctrl+C 退出。"
-            );
-            let deadline = std::time::Instant::now() + Duration::from_secs(30 * 60);
-            loop {
-                std::thread::sleep(Duration::from_secs(5));
-                listing = session.read(ctx_ref, |c| c.lectures())?;
-                booked = session.read(ctx_ref, |c| c.bookings())?;
-                let stamp = chrono::Local::now().format("%H:%M:%S");
-                let mut still_waiting = false;
-                for l in listing
-                    .lectures
-                    .iter()
-                    .filter(|l| preferences.titles.contains(&l.title))
-                {
-                    let status = listing
-                        .statuses
-                        .get(&l.id)
-                        .map(String::as_str)
-                        .unwrap_or("未知");
-                    println!("[{stamp}] {status} — {}", l.title);
-                    still_waiting |= status.starts_with("未开放");
-                }
-                candidates =
-                    filter_lectures(&listing.lectures, &preferences, &booked, buffer_minutes)?;
-                if !candidates.is_empty() {
-                    println!("[{stamp}] 目标讲座已开放，继续选择。");
-                    break;
-                }
-                if !still_waiting {
-                    println!("[{stamp}] 目标讲座不再显示为未开放，停止等待。");
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    println!("[{stamp}] 已等待 30 分钟仍未开放，停止等待。");
-                    break;
+        let waiting: Vec<_> = targets(&listing, |l| matches_preferences(l, &preferences))
+            .into_iter()
+            .filter(|id| listing.states[id].availability == Availability::NotOpen)
+            .collect();
+        if !waiting.is_empty() {
+            let window = Duration::from_secs(config.booking.wait_timeout_seconds);
+            let fallback = Duration::from_secs(config.booking.poll_interval_seconds);
+            let (fresh, end) = wait_for_open(ctx_ref, session, &waiting, window, fallback)?;
+            listing = fresh;
+            match end {
+                WaitEnd::Opened => println!("目标讲座已开放，继续选择。"),
+                WaitEnd::Settled => println!("目标讲座不再显示为未开放。"),
+                WaitEnd::TimedOut => println!("等待超时，目标仍未开放。"),
+                WaitEnd::Missed => println!("开放时间已过 60 秒仍未开放，停止等待。"),
+                WaitEnd::Stopped => {
+                    println!("已停止等待，返回主菜单。");
+                    return Ok(());
                 }
             }
+            booked = session.read(ctx_ref, |c| c.bookings())?;
+            candidates = filter_lectures(&listing.lectures, &preferences, &booked, buffer_minutes)?;
         }
     }
     if candidates.is_empty() {
@@ -375,37 +297,18 @@ pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>)
         println!("未提交任何预约。");
         return persist(ctx, config);
     }
-    let credentials = session.credentials(ctx_ref)?.clone();
-    let mut backend = LiveBackend {
-        ctx: ctx_ref,
-        client: &session.client,
-        credentials: &credentials,
-        ocr: &mut ocr,
-    };
-    let reports = run_batch(
-        &mut backend,
+    let reports = submit::submit(
+        ctx_ref,
+        session,
+        &mut ocr,
         &selected,
-        BatchOptions {
+        SubmitOptions {
             buffer_minutes,
-            captcha_retries: config.booking.captcha_retries.into(),
+            captcha_retries: config.booking.captcha_retries,
+            fast: false,
         },
     )?;
-    println!("\n本次预约结果：");
-    for report in reports {
-        let status = match report.status {
-            ItemStatus::Success => "成功",
-            ItemStatus::Failed => "失败",
-            ItemStatus::Skipped => "跳过",
-            ItemStatus::Uncertain => "结果待核实",
-        };
-        let title = selected
-            .iter()
-            .find(|l| l.id == report.id)
-            .map(|l| l.title.as_str())
-            .unwrap_or(&report.id);
-        println!("[{status}] {title} — {}", report.reason);
-    }
-    session.client.save_session()?;
+    submit::print_reports(&reports, &selected);
     persist(ctx, config)
 }
 

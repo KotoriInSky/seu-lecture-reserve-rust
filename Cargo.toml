@@ -26,6 +26,7 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 ndarray = "0.16"
 clap = { version = "4", features = ["derive", "env"] }
 rustyline = "19.0.0"
+ctrlc = "3.5.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Console"] }

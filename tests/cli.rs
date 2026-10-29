@@ -209,3 +209,19 @@ fn login_check_without_session_is_auth_error() {
     let out = run(&dir.0, &["login", "--check"]);
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
 }
+
+#[test]
+fn book_refuses_before_network_without_confirmation_or_ocr() {
+    let dir = TempDir::new();
+    // --json forbids prompts, so an unconfirmed booking must stop immediately.
+    let out = run(&dir.0, &["book", "--title", "甲", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let e: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(e["error"]["hint"].as_str().unwrap().contains("--yes"));
+    // With --yes but no OCR configured it stops before logging in.
+    let out = run(&dir.0, &["book", "--id", "x", "--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("OCR"));
+    let out = run(&dir.0, &["book", "--title", "甲", "--fast"]);
+    assert_eq!(out.status.code(), Some(1));
+}

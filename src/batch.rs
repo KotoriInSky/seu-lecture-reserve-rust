@@ -12,6 +12,11 @@ pub trait Backend {
     fn is_auth_error(&self, _error: &anyhow::Error) -> bool {
         false
     }
+    /// Checked before each new lecture only; a submission in progress is
+    /// always completed and verified first.
+    fn should_stop(&self) -> bool {
+        false
+    }
 }
 #[derive(Debug, Clone)]
 pub enum SubmitOutcome {
@@ -99,6 +104,8 @@ pub fn run_batch<B: Backend>(
         } else if state_unknown {
             report.reason =
                 "booking state unknown after prior submission; refresh before continuing".into();
+        } else if backend.should_stop() {
+            report.reason = "stopped by user before submission".into();
         } else if !lecture.reservable {
             report.reason = "lecture is not reservable".into();
         } else if bookings.iter().any(|b| b.id == lecture.id) {

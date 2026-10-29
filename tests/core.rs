@@ -13,6 +13,7 @@ struct ScriptedBackend {
     commit_uncertain: bool,
     auth_query_at: Vec<usize>,
     omit_success_booking: bool,
+    stop_after_submissions: Option<usize>,
 }
 impl Backend for ScriptedBackend {
     fn bookings(&mut self) -> anyhow::Result<Vec<Lecture>> {
@@ -43,6 +44,28 @@ impl Backend for ScriptedBackend {
     fn is_auth_error(&self, error: &anyhow::Error) -> bool {
         error.to_string() == "session expired"
     }
+    fn should_stop(&self) -> bool {
+        self.stop_after_submissions
+            .is_some_and(|n| self.submitted.len() >= n)
+    }
+}
+
+#[test]
+fn stop_request_finishes_current_item_and_skips_the_rest() {
+    let mut b = ScriptedBackend {
+        stop_after_submissions: Some(1),
+        ..Default::default()
+    };
+    let reports = run_batch(
+        &mut b,
+        &[sample("a", 10), sample("b", 12), sample("c", 14)],
+        BatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(reports[0].status, ItemStatus::Success);
+    assert_eq!(reports[0].reason, "verified in bookings");
+    assert!(reports[1..].iter().all(|r| r.status == ItemStatus::Skipped));
+    assert_eq!(b.submitted, vec!["a"]);
 }
 
 #[test]

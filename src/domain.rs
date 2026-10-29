@@ -70,6 +70,18 @@ pub fn selected_conflicts(
     }
     Ok(pairs)
 }
+/// Type, title, category and campus rules only; availability and conflicts
+/// are left to [`filter_lectures`]. Titles, when given, override category and campus.
+pub fn matches_preferences(l: &Lecture, preferences: &Preferences) -> bool {
+    if (l.online && !preferences.enable_online) || (!l.online && !preferences.enable_offline) {
+        return false;
+    }
+    if !preferences.titles.is_empty() {
+        return preferences.titles.contains(&l.title);
+    }
+    (preferences.categories.is_empty() || preferences.categories.contains(&l.category))
+        && (preferences.campuses.is_empty() || preferences.campuses.contains(&l.campus))
+}
 pub fn filter_lectures(
     lectures: &[Lecture],
     preferences: &Preferences,
@@ -83,21 +95,7 @@ pub fn filter_lectures(
     let mut result = Vec::new();
     for l in lectures {
         l.validate()?;
-        let named = !preferences.titles.is_empty();
-        if !l.reservable
-            || (l.online && !preferences.enable_online)
-            || (!l.online && !preferences.enable_offline)
-        {
-            continue;
-        }
-        if named {
-            if !preferences.titles.contains(&l.title) {
-                continue;
-            }
-        } else if (!preferences.categories.is_empty()
-            && !preferences.categories.contains(&l.category))
-            || (!preferences.campuses.is_empty() && !preferences.campuses.contains(&l.campus))
-        {
+        if !l.reservable || !matches_preferences(l, preferences) {
             continue;
         }
         let mut blocked = false;

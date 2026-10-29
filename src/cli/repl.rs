@@ -3,7 +3,7 @@ use super::exit::{self, ErrorKind};
 use super::interactive::{self, MenuAction};
 use super::prompt::Terminal;
 use super::session::Session;
-use super::{ConfigCommand, Ctx, ListArgs, LoginArgs, commands};
+use super::{BookArgs, ConfigCommand, Ctx, ListArgs, LoginArgs, WatchArgs, book, commands, wait};
 use crate::storage;
 use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -40,10 +40,13 @@ enum ReplCommand {
     },
     /// 只读列出讲座
     List(ListArgs),
-    /// 选择并预约讲座（需确认）
-    Book,
-    /// 只读监控讲座开放（后续版本）
-    Watch,
+    /// 预约：不带参数走菜单流程；带参数同 book 子命令（需确认，不支持 --yes）
+    Book {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// 只读监控讲座状态变化
+    Watch(WatchArgs),
     /// 查看或修改配置；不带参数时编辑筛选与网络偏好
     Config {
         #[command(subcommand)]
@@ -66,6 +69,14 @@ enum ReplCommand {
     /// 退出
     #[command(alias = "exit")]
     Quit,
+}
+
+/// `/book` arguments, parsed like the `book` subcommand.
+#[derive(Debug, Parser)]
+#[command(name = "/book", no_binary_name = true)]
+struct BookLine {
+    #[command(flatten)]
+    args: BookArgs,
 }
 
 enum Flow {
@@ -248,7 +259,19 @@ fn dispatch(ctx: &mut Ctx, slot: &mut Option<Session>, words: Vec<String>) -> Re
         }
         ReplCommand::Logout { all } => commands::logout(ctx, all, slot)?,
         ReplCommand::List(args) => commands::list(ctx, &args, slot)?,
-        ReplCommand::Book => interactive::run_action(ctx, &mut prompt, slot, MenuAction::Book)?,
+        ReplCommand::Book { args } if args.is_empty() => {
+            interactive::run_action(ctx, &mut prompt, slot, MenuAction::Book)?
+        }
+        ReplCommand::Book { args } => match BookLine::try_parse_from(args) {
+            Ok(line) if line.args.yes || line.args.fast => {
+                bail!("交互模式中预约必须人工确认；--yes/--fast 仅用于 book 子命令")
+            }
+            Ok(line) => book::book(ctx, &line.args, slot)?,
+            Err(e) => {
+                let _ = e.print();
+            }
+        },
+        ReplCommand::Watch(args) => wait::watch(ctx, &args, slot)?,
         ReplCommand::Config { command: None } => {
             interactive::run_action(ctx, &mut prompt, slot, MenuAction::Preferences)?
         }
@@ -260,7 +283,7 @@ fn dispatch(ctx: &mut Ctx, slot: &mut Option<Session>, words: Vec<String>) -> Re
             result?;
         }
         ReplCommand::Ocr => interactive::run_action(ctx, &mut prompt, slot, MenuAction::Ocr)?,
-        ReplCommand::Watch | ReplCommand::Doctor => {
+        ReplCommand::Doctor => {
             println!("该命令将在后续版本提供。");
         }
         ReplCommand::Menu => interactive::run_menu(ctx, &mut prompt, slot)?,
@@ -324,6 +347,10 @@ impl ReplHelper {
                     longs(nested),
                 ));
             }
+        }
+        // `/book` forwards raw words; complete the options of the real parser.
+        if let Some(entry) = flags.iter_mut().find(|(k, _)| k == "book") {
+            entry.1 = longs(&BookLine::command());
         }
         let config_commands = root
             .find_subcommand("config")
@@ -575,8 +602,27 @@ mod tests {
     }
 
     #[test]
+    fn book_and_watch_parse_like_subcommands() {
+        let line = Line::try_parse_from(["book", "--title", "甲", "--wait-open"]).unwrap();
+        let ReplCommand::Book { args } = line.command else {
+            panic!("expected book");
+        };
+        let book = BookLine::try_parse_from(args).unwrap();
+        assert!(book.args.wait_open && !book.args.yes);
+        assert_eq!(book.args.filter.titles, ["甲"]);
+        assert!(matches!(
+            Line::try_parse_from(["book"]).unwrap().command,
+            ReplCommand::Book { ref args } if args.is_empty()
+        ));
+        let watch = Line::try_parse_from(["watch", "--interval", "10s", "--exit-on-open"]).unwrap();
+        assert!(matches!(watch.command, ReplCommand::Watch(ref w) if w.exit_on_open));
+        BookLine::command().debug_assert();
+    }
+
+    #[test]
     fn completion_covers_commands_flags_and_keys() {
         let h = ReplHelper::new();
+        assert_eq!(h.candidates("/book --wait-o").1, ["--wait-open"]);
         assert_eq!(h.candidates("/li"), (0, vec!["/list".into()]));
         let (start, found) = h.candidates("/list --cand");
         assert_eq!(start, 6);

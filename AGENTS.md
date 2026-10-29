@@ -6,11 +6,11 @@
 ## 0. 30 秒速览
 
 - **项目**：东南大学讲座预约的 **Rust CLI 1.0.0**（edition 2024，GPL-3.0-only），交互式终端菜单；不是服务端，也不使用 Selenium。
-- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`config`/`version`（CLI 2.0 M1–M2，见 `docs/CLI_SPEC.md`）。预约仍只在交互菜单中、人工确认；无无人值守模式。
+- **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`version`（CLI 2.0 M1–M3，见 `docs/CLI_SPEC.md`）。预约默认人工确认；`book --yes` 可无人值守提交（仅单场），`--fast` 须配 `--yes`。
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **66 项**（42 单元 + 15 `tests/core.rs` + 9 `tests/cli.rs`；Linux 为 64 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **80 项**（54 单元 + 16 `tests/core.rs` + 10 `tests/cli.rs`；Linux 为 78 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
@@ -23,12 +23,13 @@
 | 路径 | 内容 | 关键点 |
 | --- | --- | --- |
 | `src/main.rs` | 只调用 `cli::main()` 并按返回值退出 | 唯一可执行入口 |
-| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` 提示符/`/` 命令/历史/补全；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` 子命令；`interactive.rs` 菜单、`LiveBackend`、预约编排；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
+| `src/cli/` | `mod.rs` clap 定义与分发；`repl.rs` 提示符/`/` 命令/历史/补全；`prompt.rs` `Prompt` trait（Esc→Back）；`commands.rs` login/logout/list/config；`book.rs` book；`wait.rs` watch/等待开放；`submit.rs` 唯一写路径（`LiveBackend`、`--fast` 回退、延迟复查）；`signal.rs` Ctrl+C 分阶段；`interactive.rs` 菜单与菜单预约流程；`session.rs` 凭据/会话/每命令一次重认证；`exit.rs` 退出码；`output.rs` JSON | 交互与子命令共用 `session.rs`；退出码见 `docs/CLI_SPEC.md` §3.5 |
 | `src/auth.rs` | 统一认证 CAS：RSA 加密、短信二次认证、302 `service` 解析、Cookie 会话、`SchoolClient`、`SessionExpired` | 不写明文凭据；`checked_response` 识别会话失效 |
 | `src/api.rs` | `queryActivityList.do`、`queryMyActivityList.do`、`appiontCheck.do`、`vcode.do`、`addReservation.do` 的请求与解析 | 状态判定：可预约/未开放/预约已结束/名额已满/已预约/已取消 |
 | `src/domain.rs` | `Lecture`、`Preferences`、`conflicts`、`selected_conflicts`、`filter_lectures` | 纯逻辑，最好写单测 |
 | `src/batch.rs` | `Backend` trait、`SubmitOutcome`、`run_batch`（顺序预约、重试、核验、fail-closed） | 安全语义核心，改动最危险 |
 | `src/ocr.rs` | ONNX Runtime 加载、图片预处理、argmax + CTC 解码、4 位数字校验 | 不含模型文件 |
+| `src/schedule.rs` | 轮询节奏表、服务器时钟估算、时长/时刻解析 | 纯函数；30 分钟窗口与 500 次请求上限在此定义 |
 | `src/config.rs` | `config.json` 模型/校验、键路径 get/set、`preferences.toml` 迁移、原子写 + `.bak`、`Store`（`-d`/`-c`） | 凭据永不进 `config.json`；`version`/`last_selected_ids` 只读 |
 | `src/storage.rs` | Windows DPAPI 加解密 | 非 Windows 明确 `bail`，不落明文 |
 | `tests/core.rs` | `ScriptedBackend` 模拟后端的 15 项行为测试 | 不得联网 |
@@ -59,6 +60,8 @@ cargo build --release --locked
 1. **成功只以预约记录快照包含该 ID 为准**（`batch.rs` "verified in bookings"）；服务端 `code=0` + `datas=1` 只是前提。
 2. 结果不确定（`Uncertain` / 核验失败）→ 标记"结果待核实"，**停止后续提交**，绝不自动重试写请求（`state_unknown`）。
 3. 每批最多一次重新认证（单个 `reauthenticated` 预算）；再失败即 fail-closed。
+   - `Backend::should_stop` 只在开始新场次前检查；进行中的提交必须完成并核验，`Ctrl+C` 不得中断写请求。所有提交都经 `cli/submit.rs::submit`，不要新增第二条写路径。
+   - 待核实结果只允许追加**只读**的预约记录复查（约 4 秒后一次）；`--fast` 只在学校明确拒绝（`Failed`）且非名额已满/已结束/已预约时回退一次完整流程。
 4. 所选讲座互相冲突时，提交前整体拒绝；已有预约（含线上）参与冲突检查；缓冲 0–1440 分钟。
 5. 验证码重试有上限（`BatchOptions.captcha_retries`，主程序传 2 → 每场最多 3 次尝试）；OCR 只接受 4 位 ASCII 数字，**不补零、不纠正、不替换字符**。
 6. 凭据/会话：Windows 仅 DPAPI 加密写盘；非 Windows 仅内存，**禁止新增明文回退**。
@@ -70,7 +73,7 @@ cargo build --release --locked
 - `--credentials-stdin`：仅从 stdin 读含 `card_number` / `password` 的 JSON，并强制内存会话；适合可信进程管道，避免密码进命令行/临时文件。
 - 主程序 `cargo run --release` 会真实操作学校系统（含预约写入）；未获用户同意不得运行，也不要用脚本驱动这个交互式 TUI。离线检查 REPL 可用 `-d target\<临时目录> --no-history` 启动，只看横幅/状态行/`Ctrl+C` 退出，不输入 `/list`、`/login`、`/book`。
 - 交互层新增提示一律走 `Prompt` trait，确认写操作时 `Back` 必须等于"否"（`confirm_submit`）。
-- 子命令 `login`、`list` 会真实登录/查询（只读）；同样仅在用户明确要求时运行。`config`、`version`、`logout`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑。
+- 子命令 `login`、`list`、`watch` 会真实登录/查询（只读）；`book` 会写学校数据（`--dry-run` 除外）。均仅在用户明确要求时运行，`book --yes` 绝不由 Agent 自行运行。`config`、`version`、`logout`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑。
 - 入口 302 到 VPN 门户 = 网络/代理问题（按 `USER_GUIDE`、`docs/LINUX.md` 排查），不要循环重试。
 - 验证码错误可能只返回 `code=-1` 文案；不要多设备/多会话同时取码，服务端验证码会互相失效。
 

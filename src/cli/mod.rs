@@ -1,4 +1,5 @@
 //! Command-line entry: argument parsing, dispatch, output and exit codes.
+mod book;
 mod commands;
 pub mod exit;
 mod interactive;
@@ -6,13 +7,19 @@ pub mod output;
 mod prompt;
 mod repl;
 mod session;
+mod signal;
+mod submit;
+mod wait;
 
 use crate::config::{Config, Loaded, Store};
+use crate::schedule;
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use chrono::NaiveTime;
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use exit::{CliError, ErrorKind};
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -68,11 +75,79 @@ pub enum Command {
     },
     /// 只读列出讲座、状态与名额
     List(ListArgs),
+    /// 只读监控讲座状态变化（不提交）
+    Watch(WatchArgs),
+    /// 预约指定讲座（默认人工确认；会写学校数据）
+    Book(BookArgs),
     /// 查看或修改本地配置
     #[command(subcommand)]
     Config(ConfigCommand),
     /// 显示版本
     Version,
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// 刷新间隔，不小于 5s
+    #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = schedule::parse_interval)]
+    pub interval: Duration,
+    /// 监控到今天的该时刻（HH:MM），距今不超过 30 分钟
+    #[arg(long, value_name = "HH:MM", conflicts_with = "timeout", value_parser = schedule::parse_clock)]
+    pub until: Option<NaiveTime>,
+    /// 最长监控时长，不超过 30m（默认 booking.wait_timeout_seconds）
+    #[arg(long, value_name = "DURATION", value_parser = schedule::parse_window)]
+    pub timeout: Option<Duration>,
+    /// 目标都已离开“未开放”且至少一场可预约时退出
+    #[arg(long)]
+    pub exit_on_open: bool,
+    /// 把本次筛选参数写回当前配置文件
+    #[arg(long)]
+    pub save: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("target").required(true).multiple(true).args(["id", "titles"])))]
+pub struct BookArgs {
+    /// 讲座 ID（list --json 中的 id）
+    #[arg(long, value_name = "ID", conflicts_with = "titles")]
+    pub id: Option<String>,
+    #[command(flatten)]
+    pub filter: FilterArgs,
+    /// 本次使用的 OCR 模型（不保存）
+    #[arg(long, value_name = "PATH")]
+    pub ocr_model: Option<PathBuf>,
+    /// 本次使用的 OCR 字符表（不保存）
+    #[arg(long, value_name = "PATH")]
+    pub ocr_charset: Option<PathBuf>,
+    /// 本次使用的 ONNX Runtime 动态库（不保存）
+    #[arg(long, value_name = "PATH")]
+    pub ocr_runtime: Option<PathBuf>,
+    /// 目标未开放时等待开放（booking.wait_open）
+    #[arg(long)]
+    pub wait_open: bool,
+    /// 最长等待，不超过 30m（booking.wait_timeout_seconds）
+    #[arg(long, value_name = "DURATION", value_parser = schedule::parse_window)]
+    pub wait_timeout: Option<Duration>,
+    /// 无开放时间时的刷新间隔，不小于 5s（booking.poll_interval_seconds）
+    #[arg(long, value_name = "DURATION", value_parser = schedule::parse_interval)]
+    pub poll_interval: Option<Duration>,
+    /// 每场验证码额外重试次数 0–3（booking.captcha_retries）
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=3))]
+    pub captcha_retries: Option<u8>,
+    /// 首次尝试跳过预约检查直接提交（必须与 --yes 同用）
+    #[arg(long, requires = "yes")]
+    pub fast: bool,
+    /// 只登录、读取并做本地检查，打印将提交的场次，不发送写请求
+    #[arg(long, conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// 跳过最终确认（只允许单个目标）
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// 把本次筛选与 booking 参数写回当前配置文件（不含 OCR 路径）
+    #[arg(long)]
+    pub save: bool,
 }
 
 #[derive(Debug, Args)]
@@ -343,7 +418,26 @@ fn execute(cli: Cli) -> Result<()> {
         Some(Command::Login(args)) => commands::login(&ctx, &args, &mut slot),
         Some(Command::Logout { all }) => commands::logout(&ctx, all, &mut slot),
         Some(Command::List(args)) => commands::list(&ctx, &args, &mut slot),
+        Some(Command::Watch(args)) => wait::watch(&ctx, &args, &mut slot),
+        Some(Command::Book(args)) => book::book(&ctx, &args, &mut slot),
         Some(Command::Config(cmd)) => commands::config(&ctx, cmd),
+    }
+}
+
+/// Keep a console window open when it was opened just for this process
+/// (e.g. a shortcut or double-click), so the final result stays readable.
+fn pause_if_console_owned() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::GetConsoleProcessList;
+        let mut ids = [0u32; 4];
+        // SAFETY: the buffer is valid for its full length for the duration of the call.
+        let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        if count == 1 && std::io::stdin().is_terminal() {
+            eprintln!("按回车键关闭窗口……");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        }
     }
 }
 
@@ -357,14 +451,19 @@ pub fn main() -> i32 {
         }
     };
     let json = cli.json;
-    match execute(cli) {
+    let one_shot = cli.command.is_some();
+    signal::install();
+    let code = match execute(cli) {
         Ok(()) => 0,
         Err(error) => {
             let kind = exit::classify(&error);
             if json {
                 eprintln!("{}", exit::error_json(&error, kind));
             } else if kind == ErrorKind::Cancelled {
-                eprintln!("已取消。");
+                match error.downcast_ref::<CliError>() {
+                    Some(e) => eprintln!("{}", e.message),
+                    None => eprintln!("已取消。"),
+                }
             } else {
                 eprintln!("错误：{error:#}");
                 if let Some(hint) = exit::hint_for(&error, kind) {
@@ -373,7 +472,11 @@ pub fn main() -> i32 {
             }
             kind.code()
         }
+    };
+    if one_shot {
+        pause_if_console_owned();
     }
+    code
 }
 
 #[cfg(test)]
@@ -437,6 +540,36 @@ mod tests {
         config.network.system_proxy = true;
         args.filter.apply(&mut config);
         assert!(!config.network.system_proxy);
+    }
+
+    #[test]
+    fn book_flag_constraints_follow_spec() {
+        assert!(parse(&["book", "--title", "甲", "--fast"]).is_err());
+        assert!(parse(&["book", "--title", "甲", "--fast", "--yes"]).is_ok());
+        assert!(parse(&["book", "--title", "甲", "--dry-run", "--yes"]).is_err());
+        assert!(parse(&["book", "--wait-open"]).is_err());
+        assert!(parse(&["book", "--id", "a", "--title", "甲"]).is_err());
+        assert!(parse(&["book", "--id", "a", "--wait-timeout", "31m"]).is_err());
+        assert!(parse(&["book", "--id", "a", "--poll-interval", "1s"]).is_err());
+        assert!(parse(&["book", "--id", "a", "--captcha-retries", "4"]).is_err());
+        let cli = parse(&[
+            "book",
+            "--id",
+            "a",
+            "--wait-open",
+            "--wait-timeout",
+            "10m",
+            "-y",
+        ])
+        .unwrap();
+        let Some(Command::Book(args)) = cli.command else {
+            panic!("expected book");
+        };
+        assert!(args.yes && args.wait_open);
+        assert_eq!(args.wait_timeout, Some(Duration::from_secs(600)));
+        assert!(parse(&["watch", "--interval", "4s"]).is_err());
+        assert!(parse(&["watch", "--until", "19:00", "--timeout", "5m"]).is_err());
+        assert!(parse(&["watch", "--until", "7pm"]).is_err());
     }
 
     #[test]

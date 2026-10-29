@@ -5,4 +5,5 @@ pub mod cli;
 pub mod config;
 pub mod domain;
 pub mod ocr;
+pub mod schedule;
 pub mod storage;

@@ -2,7 +2,7 @@
 
 本文只讲**怎么操作**：从启动、选菜单，到看到预约结果。编译方法见 [README](../README.md#编译)，筛选规则、存储位置和网络问题见 [使用指南](USER_GUIDE.md)，OCR 文件准备见 [OCR 模型配置](OCR_MODEL.md)。
 
-适用于当前开发版（2.0 开发中，已完成 M1、M2）。不带参数启动进入**交互模式**（`seu ▸` 提示符 + 菜单 + `/` 命令）；带子命令（`login`、`logout`、`list`、`config`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约目前只能在交互菜单中完成并需要人工确认；没有定时、候补、并发或无人值守模式。
+适用于当前开发版（2.0 开发中，已完成 M1–M3）。不带参数启动进入**交互模式**（`seu ▸` 提示符 + 菜单 + `/` 命令）；带子命令（`login`、`logout`、`list`、`config`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约可在交互菜单中完成，也可用 `book` 子命令（默认人工确认，`--yes` 跳过确认，仅限单场）；不提供定时任务、候补或并发预约。
 
 ## 速查
 
@@ -65,14 +65,15 @@ seu ▸
 
 | 命令 | 作用 |
 | --- | --- |
-| `/book` | 查询并选择讲座预约（同菜单第一项，需确认） |
+| `/book` | 不带参数：查询并选择讲座预约（同菜单第一项）；带参数同 `book` 子命令，如 `/book --title "…" --wait-open`。始终需要确认，不接受 `--yes`/`--fast` |
+| `/watch [筛选参数]` | 只读监控状态变化（同 `watch` 子命令），`Ctrl+C` 停止并回到提示符 |
 | `/list [筛选参数] [--candidates]` | 只读列出讲座 |
 | `/login [--check\|--force]`、`/logout [--all]` | 登录 / 清除会话 |
 | `/config` | 不带参数：逐项编辑筛选与网络偏好；带参数同 `config` 子命令，如 `/config set filter.buffer_minutes 15` |
 | `/ocr` | 配置 OCR 文件路径 |
 | `/status`、`/help [命令]`、`/clear`、`/version` | 状态、帮助、清屏、版本 |
 | `/quit`（或 `/exit`、`exit`） | 退出 |
-| `/watch`、`/doctor` | 后续版本提供 |
+| `/doctor` | 后续版本提供 |
 
 按键：
 
@@ -174,7 +175,7 @@ ONNX Runtime 动态库（Windows .dll / Linux .so）：
 1. 主菜单选 `查询并选择讲座预约`。
 2. 程序问 `修改上次的筛选偏好？`（默认 `否`）。直接回车沿用上次筛选；选 `是` 会重新走第 3 步的配置。
 3. 输入账号（Windows 已保存凭据时跳过），然后和只读查询一样登录、读取并打印讲座列表。
-4. 程序按筛选条件生成候选场次。若设置了 `指定讲座完整名称` 且目标讲座还显示 `未开放`，程序会保持登录、每 5 秒刷新一次状态并在终端打印当前状态（最多等 30 分钟，`Ctrl+C` 退出），目标开放后自动继续到多选；这种情况不会自动提交。其他没有候选的情况会输出 `当前没有符合筛选条件且可预约的讲座。` 并回到菜单。
+4. 程序按筛选条件生成候选场次。若设置了 `指定讲座完整名称` 且目标讲座还显示 `未开放`，程序会保持登录并按开放时间等待（规则见 [第 12 节](#12-监控与预约子命令)），只在状态变化时打印一行；`Ctrl+C` 停止等待并回到菜单。目标开放后自动继续到多选；这种情况不会自动提交。其他没有候选的情况会输出 `当前没有符合筛选条件且可预约的讲座。` 并回到菜单。
 5. 进入多选：
 
    ```text
@@ -221,13 +222,17 @@ ONNX Runtime 动态库（Windows .dll / Linux .so）：
 | `lecture is not reservable` | 跳过；场次当前不可预约 |
 | `captcha retry limit reached` | 失败；本场验证码尝试次数用完 |
 | `booking state unknown after prior submission; refresh before continuing` | 跳过；前一场结果不明，后续提交已停止 |
+| `stopped by user before submission` | 跳过；按了 `Ctrl+C`，这一场没有提交 |
+| `verified in bookings on delayed recheck` | 成功；首次核验未找到，约 4 秒后复查预约记录时找到 |
 | `... not present in verification snapshot; no automatic retry` | 待核实；提交后核验时没查到该 ID，也不会自动重试 |
 
 ## 6. 运行中取消与中断
 
 - 在菜单或输入提示中按 `Esc` / `Ctrl+C`：返回上一级，不退出程序；确认页返回不会提交。
-- 等待开放和逐场提交阶段的中断处理在后续版本完善，目前 `Ctrl+C` 会直接结束程序，请勿在提交过程中使用。
-- 不要在提交过程中强行关窗口或 `Ctrl+C`：可能留下“已提交但没来得及核验”的状态。下次启动先跑一次 `只读查询讲座` 核对已有预约，再决定是否重新预约。
+- 等待开放或 `watch` 时按 `Ctrl+C`：停止等待，不提交（交互模式回到菜单/提示符，子命令返回码 2）。
+- 逐场提交时按 `Ctrl+C`：不打断进行中的请求，当前场次提交并核验后停止，剩余场次标为 `stopped by user before submission`（跳过）；再按只会提示稍候。
+- 其他时候（如子命令读取列表中）按 `Ctrl+C` 直接退出，返回码 2。
+- 不要在提交过程中强行关窗口：可能留下“已提交但没来得及核验”的状态。下次启动先跑一次 `只读查询讲座` 核对已有预约，再决定是否重新预约。
 - 出错时程序向 stderr 打印 `错误：...`（可能附 `提示：...`），返回码见 [第 11 节](#11-参数化子命令)。非 0 返回码不代表预约一定失败，先读错误信息。
 
 ## 7. 数据与安全
@@ -337,7 +342,7 @@ seu-lecture-reserve config edit | init [--force] | reset (KEY | --all) | migrate
 | `--buffer-minutes <0-1440>` | `filter.buffer_minutes` |
 | `--proxy` / `--no-proxy` | `network.system_proxy` |
 
-参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`booking.wait_*` 与 `output.*` 目前仅保存，等待/日志功能在后续里程碑接入。
+参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`output.*` 目前仅保存，日志功能在后续里程碑接入。
 
 返回码：
 
@@ -348,7 +353,43 @@ seu-lecture-reserve config edit | init [--force] | reset (KEY | --all) | migrate
 | `2` | 用户取消 |
 | `3` | 登录失败或会话无效 |
 | `4` | 网络或代理错误 |
-| `5` | `list --candidates` 筛选后无候选 |
-| `6` / `7` | 结果待核实 / 部分失败（预留给 `book`） |
+| `5` | 无候选：`list --candidates` 为空；`watch` 没有匹配讲座；`book` 目标不在列表、未开放（未加 `--wait-open`）、已满/已结束/冲突，或等待超时 |
+| `6` | `book` 存在结果待核实的场次（未自动重试，需人工核对） |
+| `7` | `book` 存在失败场次（成功场次已核验） |
 
 `--json` 下出错时，stderr 输出 `{"error":{"kind":…,"code":…,"message":…,"hint":…}}`，stdout 为空。`list --json` 的每场讲座包含 `status_code`（`open`/`not_open`/`closed`/`full`/`booked`/`cancelled`）、`status_text`、`seats`、`opens_at`、`closes_at`，时间为 RFC 3339。
+
+## 12. 监控与预约子命令
+
+### watch（只读）
+
+```powershell
+seu-lecture-reserve watch --title "【线上】示例讲座"                 # 每 5 秒刷新，最长 30 分钟
+seu-lecture-reserve watch --campus 九龙湖校区 --interval 10s --until 19:05
+seu-lecture-reserve watch --title "【线上】示例讲座" --exit-on-open --json
+```
+
+- 目标由筛选参数决定（不看是否可预约、是否冲突）；未给任何筛选时监控全部讲座。只在状态变化时打印一行。
+- `--interval` 不小于 `5s`；`--until HH:MM` 与 `--timeout`（不超过 `30m`）二选一，默认 `booking.wait_timeout_seconds`。
+- `--exit-on-open`：目标都离开“未开放”且至少一场可预约时结束。`--json` 在结束时输出目标状态、`end`（`opened`/`timeout`/`stopped`）与 `requests`（查询次数）。
+- 到时限正常结束（返回码 0）；`Ctrl+C` 停止（返回码 2）。
+
+### book（会写学校数据）
+
+```powershell
+seu-lecture-reserve book --title "【线上】示例讲座" --dry-run              # 只看计划，不提交
+seu-lecture-reserve book --title "【线上】示例讲座" --wait-open           # 等开放，开放后人工确认
+seu-lecture-reserve book --id <ID> --wait-open --yes                      # 无人值守，只允许单场
+seu-lecture-reserve book --id <ID> --wait-open --yes --fast --json
+```
+
+- 目标：`--id`（来自 `list --json`）或完整标题 `--title`（可重复，仍受 `--online`/`--offline` 限制）。人工确认模式下匹配多场时进入多选；`--yes` 时必须只匹配一场。
+- 流程：先加载 OCR → 登录并读取列表与已有预约 → 冲突检查 →（`--wait-open` 时）等待开放 → 确认 → 逐场提交 → 以预约记录核验。
+- 等待规则：等待使用学校返回的开放时间（`YYKSSJ`）和服务器时间（`xtdqsj`）校正本机钟差：距开放 10 分钟以上每 60 秒查一次，10–5 分钟每 15 秒，5–1 分钟每 5 秒，最后 60–10 秒每 1 秒，最后 10 秒到开放后 10 秒每 0.5 秒，开放后 10–60 秒每 1 秒；开放 60 秒后仍未开放即停止。查询始终单线程顺序进行，单次运行最多 500 次，等待窗口最长 30 分钟（开放时间更远时直接报错，请在开放前 30 分钟内启动）。按 `Ctrl+C` 停止等待。 学校未给出开放时间时，按 `--poll-interval`（不小于 `5s`，默认 `booking.poll_interval_seconds`）刷新。`--wait-timeout` 不超过 `30m`。
+- `--dry-run`：只登录、读取和本地检查，打印将提交的场次（未开放的目标也列出），不调用预约检查、不取验证码、不提交。与 `--yes` 互斥。
+- `--yes`：跳过最终确认，适合在开放前启动后离开；仍逐场核验、结果不明即停止。`--json` 或 `--no-input` 下不加 `--yes` 会直接报错。
+- `--fast`：必须与 `--yes` 同用。首次尝试跳过预约检查（`appiontCheck.do`）直接取验证码提交；若被学校拒绝且原因不是名额已满/已结束/已预约，则回退完整流程再试一次。结果不明或网络错误时立即停止，不重试写请求。
+- `--captcha-retries 0–3`：验证码额外重试次数，默认 2（每场最多 3 次）。
+- `--ocr-model`/`--ocr-charset`/`--ocr-runtime` 只用于本次；`--save` 写回筛选、代理与 `booking.*`，不写 OCR 路径和 `--id`。
+- 结束时输出每场结果和汇总：`完成：x 成功 / y 失败 / z 跳过 / w 待核实`。`--json` 输出 `{"results":[{id,title,status,status_text,reason}],"summary":{…}}`。
+- 从快捷方式或双击单独打开的窗口里运行子命令时，程序结束前会等待回车，避免窗口立即关闭。
