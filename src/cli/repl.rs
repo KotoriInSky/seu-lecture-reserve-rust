@@ -16,9 +16,12 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{Cmd, Context, Editor, Helper, KeyCode, KeyEvent, Modifiers, Movement};
+use std::io::IsTerminal;
 
 const PROMPT: &str = "seu ▸ ";
 const KEYS: &str = "回车 打开菜单 · Esc 返回/清空 · Tab 补全 · ↑↓ 历史 · Ctrl+R 搜索 · ? 帮助";
+/// Grey hint after the empty prompt, like a bottom bar of shortcuts.
+const IDLE_HINT: &str = "回车 菜单 · / 命令 · Tab 补全 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+D 退出";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -334,9 +337,13 @@ fn report(error: &anyhow::Error) {
 
 struct ReplHelper {
     commands: Vec<String>,
+    /// Command (and alias) name → one-line description.
+    abouts: Vec<(String, String)>,
     flags: Vec<(String, Vec<String>)>,
     config_commands: Vec<String>,
     config_keys: Vec<String>,
+    /// Dim the inline hint; off when stdout is redirected or colour is disabled.
+    dim: bool,
 }
 impl ReplHelper {
     fn new() -> Self {
@@ -369,12 +376,62 @@ impl ReplHelper {
                     .collect()
             })
             .unwrap_or_default();
+        let mut abouts = Vec::new();
+        for sub in root.get_subcommands() {
+            let about = sub.get_about().map(|a| a.to_string()).unwrap_or_default();
+            for name in std::iter::once(sub.get_name()).chain(sub.get_all_aliases()) {
+                abouts.push((name.to_owned(), about.clone()));
+            }
+        }
         Self {
             commands: command_names(),
+            abouts,
             flags,
             config_commands,
             config_keys: crate::config::Config::keys(),
+            dim: false,
         }
+    }
+
+    /// Inline grey hint for the text before the cursor: shortcuts on an empty
+    /// line, the rest of a command name with its description, or the options
+    /// not yet used after `/command `.
+    fn hint_for(&self, line: &str) -> Option<String> {
+        if line.is_empty() {
+            return Some(format!("  {IDLE_HINT}"));
+        }
+        let rest = line.strip_prefix('/')?;
+        if !rest.contains(char::is_whitespace) {
+            let (name, about) = self.abouts.iter().find(|(n, _)| n.starts_with(rest))?;
+            return Some(format!("{}  {about}", &name[rest.len()..]));
+        }
+        if !line.ends_with(' ') {
+            return None;
+        }
+        let words: Vec<_> = rest.split_whitespace().collect();
+        if words == ["config"] {
+            return Some(self.config_commands.join(" | "));
+        }
+        let key = match words.as_slice() {
+            ["config", sub, ..] => format!("config {sub}"),
+            [first, ..] => (*first).to_owned(),
+            [] => return None,
+        };
+        let flags = &self.flags.iter().find(|(k, _)| *k == key)?.1;
+        let unused: Vec<_> = flags
+            .iter()
+            .filter(|f| *f != "--help" && !words.contains(&f.as_str()))
+            .collect();
+        if unused.is_empty() {
+            return None;
+        }
+        let shown: Vec<_> = unused.iter().take(5).map(|f| f.as_str()).collect();
+        let more = if unused.len() > shown.len() {
+            " …（Tab 查看全部）"
+        } else {
+            ""
+        };
+        Some(format!("{}{more}", shown.join(" ")))
     }
 
     fn candidates(&self, line: &str) -> (usize, Vec<String>) {
@@ -445,8 +502,23 @@ impl Completer for ReplHelper {
 }
 impl Hinter for ReplHelper {
     type Hint = String;
+    fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<String> {
+        if pos == line.len() {
+            self.hint_for(line)
+        } else {
+            None
+        }
+    }
 }
-impl Highlighter for ReplHelper {}
+impl Highlighter for ReplHelper {
+    fn highlight_hint<'h>(&self, hint: &'h str) -> std::borrow::Cow<'h, str> {
+        if self.dim {
+            format!("\x1b[2m{hint}\x1b[0m").into()
+        } else {
+            hint.into()
+        }
+    }
+}
 impl Validator for ReplHelper {}
 impl Helper for ReplHelper {}
 
@@ -458,7 +530,13 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
         .auto_add_history(false)
         .build();
     let mut editor: Editor<ReplHelper, DefaultHistory> = Editor::with_config(config)?;
-    editor.set_helper(Some(ReplHelper::new()));
+    let dim = std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && ctx.config.output.color != crate::config::Color::Never;
+    editor.set_helper(Some(ReplHelper {
+        dim,
+        ..ReplHelper::new()
+    }));
     editor.bind_sequence(
         KeyEvent(KeyCode::Esc, Modifiers::NONE),
         Cmd::Kill(Movement::WholeLine),
@@ -530,6 +608,8 @@ pub fn run(mut ctx: Ctx) -> Result<()> {
         if let Some(session) = &slot {
             let _ = session.client.save_session();
         }
+        // Keep the state visible above the next prompt after every command.
+        println!("\n{}", status_line(&ctx, &slot));
     }
     if let Some(path) = &history
         && let Err(e) = editor.save_history(path)
@@ -626,6 +706,20 @@ mod tests {
         let watch = Line::try_parse_from(["watch", "--interval", "10s", "--exit-on-open"]).unwrap();
         assert!(matches!(watch.command, ReplCommand::Watch(ref w) if w.exit_on_open));
         BookLine::command().debug_assert();
+    }
+
+    #[test]
+    fn inline_hints_show_shortcuts_commands_and_options() {
+        let h = ReplHelper::new();
+        assert!(h.hint_for("").unwrap().contains("Ctrl+D 退出"));
+        assert_eq!(h.hint_for("/li").unwrap(), "st  只读列出讲座");
+        assert!(h.hint_for("/list ").unwrap().starts_with("--title"));
+        let after = h.hint_for("/list --title 甲 ").unwrap();
+        assert!(!after.contains("--title"));
+        assert!(h.hint_for("/config ").unwrap().contains("set"));
+        assert!(h.hint_for("/list --tit").is_none());
+        assert!(h.hint_for("hello").is_none());
+        assert!(h.hint_for("/zzz").is_none());
     }
 
     #[test]
