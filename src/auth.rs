@@ -24,6 +24,30 @@ const VPN_HOST: &str = "vpn.seu.edu.cn";
 /// The VPN (Sangfor aTrust) "校内人员" login: it redirects to the same unified
 /// authentication with a VPN `service`. Verified 2026-10-29.
 const VPN_CAS_LOGIN: &str = "https://vpn.seu.edu.cn/passport/v1/public/casLogin?sfDomain=CAS-auth";
+/// Every aTrust portal API call from a plain browser carries these; without
+/// them the server answers 400. Verified 2026-11-11.
+const VPN_API_QUERY: &str = "clientType=SDPBrowserClient&platform=Windows&lang=zh-CN";
+/// The unified authentication's 30-day trusted-device cookie: keeping it
+/// across re-logins spares an SMS each time.
+const TRUSTED_DEVICE_COOKIE: &str = "TRUST_DEVICE_";
+
+/// A copy of `store` holding only the trusted-device cookies.
+fn trusted_device_only(store: &CookieStore) -> Result<CookieStore> {
+    let mut plain = Vec::new();
+    cookie_store::serde::json::save_incl_expired_and_nonpersistent(store, &mut plain)
+        .map_err(|_| anyhow::anyhow!("会话序列化失败"))?;
+    let cookies: Vec<Value> = serde_json::from_slice(&plain)?;
+    let kept: Vec<Value> = cookies
+        .into_iter()
+        .filter(|c| {
+            c["raw_cookie"]
+                .as_str()
+                .is_some_and(|raw| raw.starts_with(TRUSTED_DEVICE_COOKIE))
+        })
+        .collect();
+    cookie_store::serde::json::load(serde_json::to_vec(&kept)?.as_slice())
+        .map_err(|_| anyhow::anyhow!("会话格式无效"))
+}
 
 fn school_url(url: &url::Url) -> bool {
     matches!(url.scheme(), "http" | "https")
@@ -171,11 +195,14 @@ pub struct SchoolClient {
 }
 
 impl SchoolClient {
+    /// Drop the login session before signing in again; the trusted-device
+    /// cookie stays so the school does not ask for another SMS.
     pub fn clear_session(&self) -> Result<()> {
-        self.jar
+        let mut store = self
+            .jar
             .lock()
-            .map_err(|_| anyhow::anyhow!("会话锁不可用"))?
-            .clear();
+            .map_err(|_| anyhow::anyhow!("会话锁不可用"))?;
+        *store = trusted_device_only(&store)?;
         Ok(())
     }
     pub fn new(session_path: PathBuf, use_system_proxy: bool) -> Result<Self> {
@@ -265,34 +292,29 @@ impl SchoolClient {
             .context("统一认证返回了无法识别的数据")
     }
 
-    /// Walk the entry redirects (possibly via the VPN gateway) to the unified
-    /// authentication page and return its `service`; `None` if already signed in.
-    fn login_service(&self) -> Result<Option<String>> {
+    /// Where the business entry sends this session: already signed in, the
+    /// unified authentication for ehall, or the aTrust gateway's `verify` URL.
+    fn login_entry(&self) -> Result<Entry> {
         let mut url = url::Url::parse(ENTRY)?;
-        let mut via_vpn = false;
         for _ in 0..10 {
             let response = send(self.login_http.get(url.clone()))?;
             if response.status().is_success() {
-                // The VPN portal page is a single-page app; its CAS login
-                // entry leads to the unified authentication instead.
-                if url.host_str() == Some(VPN_HOST) && !via_vpn {
-                    via_vpn = true;
-                    url = url::Url::parse(VPN_CAS_LOGIN)?;
-                    continue;
-                }
                 ensure!(
                     url.host_str() == Some("ehall.seu.edu.cn"),
                     "学校登录入口停在 {}，未进入统一认证页",
                     url.host_str().unwrap_or("未知地址")
                 );
-                return Ok(None);
+                return Ok(Entry::SignedIn);
             }
             let next = redirect_target(&response).context("学校登录入口没有返回认证重定向")?;
+            if next.host_str() == Some(VPN_HOST) {
+                return Ok(Entry::Vpn(next));
+            }
             if next.host_str() == Some("auth.seu.edu.cn") {
-                return service_from_login_url(&next).map(Some);
+                return service_from_login_url(&next).map(Entry::Auth);
             }
             ensure!(
-                login_chain_url(&next),
+                school_url(&next),
                 "学校登录入口被重定向到 {}，可能是网络门户或代理拦截",
                 next.host_str().unwrap_or("未知地址")
             );
@@ -327,16 +349,14 @@ impl SchoolClient {
         bail!("统一认证回跳次数过多")
     }
 
-    pub fn login(
+    /// One unified-authentication sign-in for `service` (ehall or the VPN
+    /// portal), with the SMS second factor if asked; returns where it lands.
+    fn cas_login(
         &self,
+        service: &str,
         credentials: &Credentials,
-        mut read_sms: impl FnMut() -> Result<String>,
-    ) -> Result<()> {
-        let Some(service) = self.login_service()? else {
-            // Authentication still needs verification through the business API by caller.
-            self.save_session()?;
-            return Ok(());
-        };
+        read_sms: &mut impl FnMut() -> Result<String>,
+    ) -> Result<url::Url> {
         let mut sms = String::new();
         for attempt in 0..2 {
             let key = self.auth_json("getChiperKey", &json!({}))?;
@@ -373,8 +393,7 @@ impl SchoolClient {
                         landed.host_str() != Some("auth.seu.edu.cn"),
                         "统一认证回跳后仍停留在认证页，请稍后重试"
                     );
-                    self.save_session()?;
-                    return Ok(());
+                    return Ok(landed);
                 }
                 Some(502) if attempt == 0 => {
                     let sent = self
@@ -396,6 +415,179 @@ impl SchoolClient {
         }
         bail!("统一认证未完成")
     }
+
+    /// Call the aTrust portal API the way its web page does.
+    ///
+    /// `path` may carry its own query; the CSRF header is only sent once the
+    /// portal has handed out a token (an empty one is rejected with 403).
+    fn vpn_api(&self, post: bool, path: &str, csrf: Option<&str>, body: &Value) -> Result<Value> {
+        let joiner = if path.contains('?') { '&' } else { '?' };
+        let url = format!("https://{VPN_HOST}{path}{joiner}{VPN_API_QUERY}");
+        let mut request = if post {
+            self.login_http.post(url).json(body)
+        } else {
+            self.login_http.get(url)
+        };
+        if let Some(csrf) = csrf.filter(|c| !c.is_empty()) {
+            let trace = format!("{:016x}", rand::random::<u64>());
+            request = request
+                .header("x-csrf-token", csrf)
+                .header("x-sdp-traceid", trace);
+        }
+        let response = send(request)?;
+        let name = path.split('?').next().unwrap_or(path);
+        ensure!(
+            response.status().is_success(),
+            "学校 VPN 接口 {name} 返回 HTTP {}",
+            response.status().as_u16()
+        );
+        let value: Value = response
+            .json()
+            .map_err(|e| anyhow::anyhow!(e.without_url()))
+            .context("学校 VPN 返回了无法识别的数据")?;
+        ensure!(
+            value["code"].as_i64() == Some(0),
+            "学校 VPN 登录未完成（{name}）：{}",
+            value["message"].as_str().unwrap_or("未知错误")
+        );
+        Ok(value)
+    }
+
+    /// Finish the aTrust web sign-in after the CAS callback: report a browser
+    /// endpoint, then walk `nextService` until the portal session is complete.
+    fn vpn_finish(&self, callback: &url::Url) -> Result<()> {
+        let (mut next, ticket) = vpn_callback(callback)?;
+        let config = self.vpn_api(
+            false,
+            "/passport/v1/public/authConfig?mod=1",
+            None,
+            &Value::Null,
+        )?;
+        let csrf = config["data"]["security"]["csrfToken"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(ticket) = ticket {
+            let device = vpn_device_id();
+            let body = json!({"ticket": ticket, "deviceId": device,
+                "env": {"endpoint": {"device_id": device, "device": {"type": "browser"}}}});
+            self.vpn_api(true, "/controller/v1/public/reportEnv", Some(&csrf), &body)?;
+        }
+        for _ in 0..4 {
+            let result = match next.as_str() {
+                "" => return Ok(()),
+                "auth/authCheck" => self.vpn_api(
+                    false,
+                    "/passport/v1/auth/authCheck",
+                    Some(&csrf),
+                    &Value::Null,
+                )?,
+                "auth/accessCheck" => self.vpn_api(
+                    true,
+                    "/passport/v1/auth/accessCheck",
+                    Some(&csrf),
+                    &json!({}),
+                )?,
+                other => bail!("学校 VPN 要求额外的认证步骤（{other}），程序暂不支持"),
+            };
+            next = result["data"]["nextService"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+        }
+        bail!("学校 VPN 登录步骤过多")
+    }
+
+    /// Sign in to the aTrust web portal, then revisit the gateway's `verify`
+    /// URL so it lets this session through to ehall. Returns ehall's own CAS
+    /// `service`, or `None` when ehall is already signed in.
+    fn vpn_login(
+        &self,
+        credentials: &Credentials,
+        read_sms: &mut impl FnMut() -> Result<String>,
+        verify: url::Url,
+    ) -> Result<Option<String>> {
+        // Open the gateway's sign-in page first, as the browser does.
+        self.follow_login_chain(verify.clone())?;
+        let portal = self.follow_login_chain(url::Url::parse(VPN_CAS_LOGIN)?)?;
+        let service = service_from_login_url(&portal)?;
+        ensure!(
+            url::Url::parse(&service)?.host_str() == Some(VPN_HOST),
+            "学校 VPN 的统一认证入口异常"
+        );
+        let callback = self.cas_login(&service, credentials, read_sms)?;
+        self.vpn_finish(&callback)?;
+        let landed = self.follow_login_chain(verify)?;
+        match landed.host_str() {
+            Some("ehall.seu.edu.cn") => Ok(None),
+            Some("auth.seu.edu.cn") => {
+                let service = service_from_login_url(&landed)?;
+                ensure!(
+                    url::Url::parse(&service)?.host_str() == Some("ehall.seu.edu.cn"),
+                    "学校 VPN 放行后的认证目标不是办事大厅"
+                );
+                Ok(Some(service))
+            }
+            _ => bail!("已登录学校 VPN，但网关仍未放行办事大厅"),
+        }
+    }
+
+    pub fn login(
+        &self,
+        credentials: &Credentials,
+        mut read_sms: impl FnMut() -> Result<String>,
+    ) -> Result<()> {
+        let service = match self.login_entry()? {
+            Entry::SignedIn => None,
+            Entry::Auth(service) => Some(service),
+            Entry::Vpn(verify) => self.vpn_login(credentials, &mut read_sms, verify)?,
+        };
+        if let Some(service) = service {
+            let landed = self.cas_login(&service, credentials, &mut read_sms)?;
+            ensure!(
+                landed.host_str() == Some("ehall.seu.edu.cn"),
+                "统一认证回跳后没有回到办事大厅"
+            );
+        }
+        // Authentication still needs verification through the business API by caller.
+        self.save_session()?;
+        Ok(())
+    }
+}
+
+enum Entry {
+    SignedIn,
+    Auth(String),
+    Vpn(url::Url),
+}
+
+/// `nextService` and, when the portal asks for an endpoint report first, the
+/// report ticket from the aTrust CAS callback page.
+fn vpn_callback(callback: &url::Url) -> Result<(String, Option<String>)> {
+    ensure!(
+        callback.host_str() == Some(VPN_HOST),
+        "学校 VPN 统一认证回跳异常"
+    );
+    let param = |key: &str| {
+        callback
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    };
+    let data: Value = param("data")
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .unwrap_or(Value::Null);
+    let ticket = (data["env"]["need"].as_bool() == Some(true))
+        .then(|| data["ticket"].as_str().map(str::to_owned))
+        .flatten();
+    Ok((param("nextService").unwrap_or_default(), ticket))
+}
+
+/// A browser-style endpoint id: hex with a leading "00", as the portal makes.
+fn vpn_device_id() -> String {
+    std::iter::once("00".to_owned())
+        .chain((0..31).map(|_| format!("{:02x}", rand::random::<u8>())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -443,6 +635,51 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_the_session_keeps_only_the_trusted_device_cookie() {
+        let client = SchoolClient::new_ephemeral(false).unwrap();
+        let auth = url::Url::parse("https://auth.seu.edu.cn/auth/casback/casLogin").unwrap();
+        let ehall = url::Url::parse(ENTRY).unwrap();
+        {
+            let mut jar = client.jar.lock().unwrap();
+            jar.parse("TRUST_DEVICE_abc=1; Secure; Path=/; Max-Age=2592000", &auth)
+                .unwrap();
+            jar.parse("TGT=x; Path=/", &auth).unwrap();
+            jar.parse("GS_SESSIONID=y; Path=/", &ehall).unwrap();
+        }
+        client.clear_session().unwrap();
+        let jar = client.jar.lock().unwrap();
+        let names: Vec<&str> = jar.iter_any().map(|c| c.name()).collect();
+        assert_eq!(names, ["TRUST_DEVICE_abc"]);
+    }
+
+    #[test]
+    fn vpn_callback_reads_next_step_and_report_ticket() {
+        // Shape observed 2026-11-11 after the "校内人员" CAS callback.
+        let mut u = url::Url::parse("https://vpn.seu.edu.cn/portal/shortcut.html").unwrap();
+        u.query_pairs_mut()
+            .append_pair("source", "auth_cas")
+            .append_pair("dest", "#!/service")
+            .append_pair(
+                "data",
+                r#"{"env":{"need":true,"timing":"pre-login"},"ticket":"tk"}"#,
+            )
+            .append_pair("nextService", "auth/authCheck");
+        assert_eq!(
+            vpn_callback(&u).unwrap(),
+            ("auth/authCheck".into(), Some("tk".into()))
+        );
+        let mut u = url::Url::parse("https://vpn.seu.edu.cn/portal/shortcut.html").unwrap();
+        u.query_pairs_mut()
+            .append_pair("data", r#"{"env":{"need":false},"ticket":"tk"}"#);
+        assert_eq!(vpn_callback(&u).unwrap(), (String::new(), None));
+        let ehall = url::Url::parse(ENTRY).unwrap();
+        assert!(vpn_callback(&ehall).is_err());
+        let id = vpn_device_id();
+        assert!(id.starts_with("00") && id.len() == 64);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]
