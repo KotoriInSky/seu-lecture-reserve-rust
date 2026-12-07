@@ -2,7 +2,7 @@
 
 本文只讲**怎么操作**：从启动、选菜单，到看到预约结果。编译方法见 [README](../README.md#编译)，筛选规则、存储位置和网络问题见 [使用指南](USER_GUIDE.md)，OCR 文件准备见 [OCR 模型配置](OCR_MODEL.md)。
 
-适用于 `seu-lecture-reserve` 2.0.0。不带参数启动进入**交互模式**（`seu ▸` 提示符 + 菜单 + `/` 命令）；带子命令（`login`、`logout`、`list`、`watch`、`book`、`config`、`ocr`、`doctor`、`completions`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约可在交互菜单中完成，也可用 `book` 子命令；目标确定后有余票即直接提交，不再二次确认（脚本等非交互运行需加 `--yes`，仅限单场）；不提供定时任务、候补或并发预约。
+适用于 `seu-lecture-reserve` 2.0.1。不带参数启动进入**交互模式**（`seu ▸` 提示符 + 菜单 + `/` 命令）；带子命令（`login`、`logout`、`list`、`watch`、`book`、`config`、`ocr`、`doctor`、`completions`、`version`）走参数化模式，见 [第 11 节](#11-参数化子命令)。预约可在交互菜单中完成，也可用 `book` 子命令；目标确定后有余票即直接提交，不再二次确认（脚本等非交互运行需加 `--yes`，仅限单场）；不提供定时任务、候补或并发预约。
 
 ## 速查
 

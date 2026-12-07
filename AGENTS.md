@@ -5,12 +5,12 @@
 
 ## 0. 30 秒速览
 
-- **项目**：东南大学讲座预约的 **Rust CLI 2.0.0**（edition 2024，GPL-3.0-only），交互 REPL + 参数化子命令；不是服务端，也不使用 Selenium。
+- **项目**：东南大学讲座预约的 **Rust CLI 2.0.1**（edition 2024，GPL-3.0-only），交互 REPL + 参数化子命令；不是服务端，也不使用 Selenium。
 - **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`ocr`/`doctor`/`completions`/`version`（CLI 2.0 M1–M4 已完成，见 `docs/CLI_SPEC.md`，含 §11 实施后调整）。预约不再二次确认：目标确定（指定名称/`--id`/勾选完成）后有余票即提交；非交互运行 `book` 必须加 `--yes`（仅单场），`--fast` 须配 `--yes`。
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **104 项**（75 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 102 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **106 项**（77 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 104 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
