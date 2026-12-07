@@ -36,6 +36,7 @@
 | `tests/cli.rs` | 二进制黑盒测试（临时 `-d` 目录，stdin 为 null） | 不得联网；只跑不访问学校的命令 |
 | `examples/check_connection.rs` | 只读真实连接检查 | **会真实登录**，谨慎运行 |
 | `.github/workflows/check.yml` | CI：Windows + Ubuntu 上 fmt/clippy/test/build | 本地必须复现 |
+| `.github/workflows/release.yml` | 推送 `v*` tag 时编译 Windows/Linux/macOS × x64/ARM64 并附到 Release | 手动运行可补已有 tag；会公开发布，Agent 不自行推 tag |
 
 ## 3. 构建与验证（提交前必须全绿）
 

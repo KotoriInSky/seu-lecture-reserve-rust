@@ -13,7 +13,18 @@ cargo build --release --locked
 
 自动化测试使用模拟响应，不连接学校，也不会产生预约。GitHub Actions 在 Windows 和 Ubuntu 上运行这些检查。
 
-输出位于 `target/release/`。Windows 文件名为 `seu-lecture-reserve.exe`，Linux 为 `seu-lecture-reserve`。项目以源码形式发布，用户自行编译。
+输出位于 `target/release/`。Windows 文件名为 `seu-lecture-reserve.exe`，Linux 为 `seu-lecture-reserve`。推送 `v*` tag 时，`.github/workflows/release.yml` 在原生 runner 上编译以下目标并附到同名 Release（压缩包内含可执行文件、README、CHANGELOG、LICENSE，另附 `SHA256SUMS.txt`）：
+
+| 目标 | Runner |
+| --- | --- |
+| `x86_64-pc-windows-msvc` | `windows-latest` |
+| `aarch64-pc-windows-msvc` | `windows-11-arm` |
+| `x86_64-unknown-linux-gnu` | `ubuntu-22.04`（glibc 2.35） |
+| `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` |
+| `aarch64-apple-darwin` | `macos-latest` |
+| `x86_64-apple-darwin` | `macos-latest`（交叉编译，不做运行冒烟） |
+
+已有 tag 可在 Actions 页手动运行该工作流并填写 tag，产物会追加（同名覆盖）到对应 Release；不填 tag 只生成构建产物。不提供 musl 静态版本：`ort` 以 load-dynamic 方式在运行时加载 ONNX Runtime。
 
 ## 真实接口检查
 

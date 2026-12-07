@@ -2,7 +2,7 @@
 
 东南大学研究生讲座预约工具，支持筛选、多选、验证码识别和时间冲突检查。
 
-版本 `2.0.1`，自行编译使用。更新说明见 [CHANGELOG](CHANGELOG.md)。
+版本 `2.0.1`，可自行编译，或从 [Releases](https://github.com/KotoriInSky/seu-lecture-reserve-rust/releases) 下载预编译版本（Windows / Linux / macOS，x64 与 ARM64；不含 OCR 模型和 ONNX Runtime，准备方法见 [OCR 模型](docs/OCR_MODEL.md)）。更新说明见 [CHANGELOG](CHANGELOG.md)。
 
 ## 编译
 
@@ -45,7 +45,7 @@ seu-lecture-reserve doctor --network      # 遇到网络或登录问题先自检
 | Windows x64 | 登录、OCR、预约及结果核验 |
 | Linux x64（WSL2 Ubuntu） | 构建、OCR、登录和查询；测试使用 Windows 转发，直连及真实预约待验证 |
 
-macOS 暂未测试。详见 [Linux 与 WSL2](docs/LINUX.md)、[开发说明](docs/DEVELOPMENT.md)及[学校接口](docs/HTTP_PROTOCOL.md)。
+Windows ARM64、Linux ARM64 和 macOS 只提供 CI 编译产物，未做实际使用测试；非 Windows 平台账号与会话仅保存在内存中。详见 [Linux 与 WSL2](docs/LINUX.md)、[开发说明](docs/DEVELOPMENT.md)及[学校接口](docs/HTTP_PROTOCOL.md)。
 
 ## 许可与来源
 
