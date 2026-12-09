@@ -6,7 +6,8 @@ use ort::{
     value::{Tensor, ValueType},
 };
 
-const CLASSES: usize = 8210;
+/// Upper bound on charset size; ddddocr's default charset has 8210 classes.
+const MAX_CLASSES: usize = 100_000;
 const HEIGHT: usize = 64;
 const MAX_WIDTH: usize = 4096;
 
@@ -42,10 +43,7 @@ impl Ocr {
             "Expected ddddocr grayscale, dynamic-width, height-64 configuration"
         );
         let dictionary = config.charset;
-        ensure!(
-            dictionary.len() == CLASSES && dictionary[0].is_empty(),
-            "Expected ddddocr 8210-class charset with empty blank at index zero"
-        );
+        validate_charset(&dictionary)?;
         let runtime = std::fs::canonicalize(&paths.runtime)?;
         ort::init_from(runtime.to_string_lossy())
             .commit()
@@ -66,15 +64,18 @@ impl Ocr {
         // These exported models have inaccurate static output shape metadata.
         // Validate the actual tensor dimensions after inference instead.
         ensure!(session.outputs.len() == 1, "Expected one ddddocr output");
-        Ok(Self {
+        let mut ocr = Self {
             session,
             dictionary,
-        })
+        };
+        // Run once on a blank canvas so a model/charset class-count mismatch
+        // fails here (ocr check) instead of during a booking.
+        ocr.run(ndarray::Array4::<f32>::zeros((1, 1, HEIGHT, HEIGHT)))
+            .context("OCR model output does not match the charset")?;
+        Ok(ocr)
     }
 
-    /// Decode all model classes; no digit filtering or prediction repair.
-    pub fn recognize_raw(&mut self, bytes: &[u8]) -> Result<String> {
-        let input = preprocess(bytes)?;
+    fn run(&mut self, input: ndarray::Array4<f32>) -> Result<String> {
         let outputs = self
             .session
             .run(ort::inputs!["input1" => Tensor::from_array(input)?])?;
@@ -82,9 +83,42 @@ impl Ocr {
         decode_ctc(shape, scores, &self.dictionary)
     }
 
+    /// Decode all model classes; no digit filtering or prediction repair.
+    pub fn recognize_raw(&mut self, bytes: &[u8]) -> Result<String> {
+        let input = preprocess(bytes)?;
+        self.run(input)
+    }
+
     pub fn recognize(&mut self, bytes: &[u8]) -> Result<String> {
         validate_prediction(self.recognize_raw(bytes)?)
     }
+}
+
+/// A CTC charset: blank (empty string) at index zero, then distinct,
+/// non-empty labels. Any class count is accepted, so custom-trained
+/// digit models load as well as ddddocr's 8210-class default.
+fn validate_charset(charset: &[String]) -> Result<()> {
+    ensure!(
+        (2..=MAX_CLASSES).contains(&charset.len()),
+        "OCR charset must have between 2 and {MAX_CLASSES} entries; found {}",
+        charset.len()
+    );
+    ensure!(
+        charset[0].is_empty(),
+        "OCR charset must have the empty CTC blank at index zero"
+    );
+    let mut seen = std::collections::HashSet::new();
+    for label in &charset[1..] {
+        ensure!(
+            !label.is_empty(),
+            "OCR charset has an empty label outside index zero"
+        );
+        ensure!(
+            seen.insert(label.as_str()),
+            "OCR charset has a duplicate label: {label:?}"
+        );
+    }
+    Ok(())
 }
 
 fn validate_prediction(prediction: String) -> Result<String> {
@@ -195,6 +229,53 @@ mod tests {
         for text in ["0字68", "068", "00688", "１２３４", " 668"] {
             assert!(validate_prediction(text.into()).is_err());
         }
+    }
+    #[test]
+    fn charset_of_any_size_with_blank_first_is_accepted() {
+        let labels = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Custom digit-only model (dddd_trainer style) and a large charset.
+        assert!(
+            validate_charset(&labels(&[
+                "", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+            ]))
+            .is_ok()
+        );
+        let mut big = vec![String::new()];
+        big.extend((0..8209).map(|i| format!("c{i}")));
+        assert!(validate_charset(&big).is_ok());
+    }
+    #[test]
+    fn malformed_charsets_are_rejected() {
+        let labels = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for bad in [
+            labels(&[]),
+            labels(&[""]),
+            labels(&["0", "1", "2"]),
+            labels(&["", "0", "", "1"]),
+            labels(&["", "0", "1", "0"]),
+        ] {
+            assert!(validate_charset(&bad).is_err(), "{bad:?}");
+        }
+        let mut huge = vec![String::new()];
+        huge.extend((0..MAX_CLASSES).map(|i| format!("c{i}")));
+        assert!(validate_charset(&huge).is_err());
+    }
+    #[test]
+    fn output_classes_must_match_charset() {
+        let digits: Vec<String> = std::iter::once(String::new())
+            .chain((0..10).map(|d| d.to_string()))
+            .collect();
+        // Model emits 8210 classes but the charset has 11: reject.
+        assert!(decode_ctc(&[1, 1, 8210], &vec![0.0; 8210], &digits).is_err());
+        assert_eq!(
+            decode_ctc(
+                &[1, 1, 11],
+                &[0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.],
+                &digits
+            )
+            .unwrap(),
+            "7"
+        );
     }
     #[test]
     fn bad_dimensions_are_errors() {

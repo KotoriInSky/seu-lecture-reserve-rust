@@ -9,7 +9,7 @@
 | 配置键 | 文件 | 说明 |
 | --- | --- | --- |
 | `ocr.model` | `common_old.onnx` | ddddocr 1.6.1 默认模型，约 13.6 MB，各平台通用 |
-| `ocr.charset` | `ddddocr-charset.json` | 字符表（8210 项）及预处理配置，各平台通用 |
+| `ocr.charset` | `ddddocr-charset.json` | 字符表（默认模型为 8210 项）及预处理配置，各平台通用 |
 | `ocr.runtime` | ONNX Runtime 动态库 | **必须与程序的系统和架构一致**，见下表 |
 
 | 程序版本 | `ocr.runtime` 填写的文件 |
@@ -123,20 +123,20 @@ seu-lecture-reserve ocr test --image captcha.png    # 可选：对一张验证�
 | 检查项 | 要求 |
 | --- | --- |
 | 模型输入 | 只有一个输入，名为 `input1`，float32，形状 `[N,1,64,W]`（灰度、高 64、宽度可变） |
-| 模型输出 | `[T,1,类别数]`，按 CTC 解码 |
+| 模型输出 | `[T,1,类别数]`，类别数必须等于字符表项数，按 CTC 解码 |
 | 字符表 JSON | 含 `charset`、`word`、`image`、`channel`；要求 `word=false`、`image=[-1,64]`、`channel=1` |
-| 类别数 | **正好 8210 项**，第 0 项为空字符串（CTC blank） |
+| 字符表内容 | 2–100000 项；第 0 项为空字符串（CTC blank），其余各项非空且不重复 |
 | 识别结果 | 只接受 4 位 ASCII 数字 |
 
-也就是说，目前只能换成与 ddddocr 默认模型**同一套字符表**的模型。可以用 [Netron](https://netron.app/) 打开 `.onnx` 文件，查看输入名和形状。
+字符表大小不限，只认数字的自训模型也能加载。`ocr check` 会用空白图实际推理一次，模型输出类别数与字符表不一致时当场报错，不会等到预约时才失败。可以用 [Netron](https://netron.app/) 打开 `.onnx` 文件，查看输入名和形状。
 
 ### 可以尝试的模型
 
 | 模型 | 获取方式 | 能否直接使用 |
 | --- | --- | --- |
 | ddddocr 默认模型 `common_old.onnx` | 第 2 节脚本导出 | 可以（已验证） |
-| ddddocr Beta 模型 `common.onnx` | 同一个 pip 包内；导出脚本改用 `ddddocr.DdddOcr(beta=True, show_ad=False)`，复制 `common.onnx`，并去掉 `assert` 那一行 | **未验证**：要看它的字符表是否也是 8210 项，以 `ocr check` 的结果为准 |
-| 用 [dddd_trainer](https://github.com/sml2h3/dddd_trainer) 自己训练的数字验证码模型 | 收集并标注学校验证码后训练，`ImageHeight: 64`、`ImageChannel: 1`、`Word: false`；训练完成后自动导出 ONNX | **目前不能**：自训模型的字符表通常只有数字，类别数不是 8210，会被拒绝。要用需改代码，放开 `src/ocr.rs` 中固定的 8210 类检查 |
+| ddddocr Beta 模型 `common.onnx` | 同一个 pip 包内；导出脚本改用 `ddddocr.DdddOcr(beta=True, show_ad=False)`，复制 `common.onnx`，并去掉 `assert` 那一行 | **未验证**：以 `ocr check` 的结果为准 |
+| 用 [dddd_trainer](https://github.com/sml2h3/dddd_trainer) 自己训练的数字验证码模型 | 收集并标注学校验证码后训练，`ImageHeight: 64`、`ImageChannel: 1`、`Word: false`；训练完成后自动导出 ONNX；`ocr.charset` 填配套的字符表 JSON（需含 `charset`、`word`、`image`、`channel` 四个字段） | **未实测**：程序已不限制类别数；若导出字符表的 blank 不在第 0 位或输入名不是 `input1`，`ocr check` 会报错 |
 
 PaddleOCR、Tesseract 等其他 OCR 的预处理方式和输出格式都不同，不能直接替换。
 

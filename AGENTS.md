@@ -10,7 +10,7 @@
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **106 项**（77 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 104 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **109 项**（80 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 107 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
@@ -80,8 +80,8 @@ cargo build --release --locked
 
 ## 7. OCR（仓库不含模型/运行库）
 
-- `*.onnx`、`*.dll`、`*.so`、`*.dpapi`、`.local/` 均被 `.gitignore` 排除；准备步骤见 `docs/OCR_MODEL.md`（Python 3.11 venv：`ddddocr==1.6.1` + `onnxruntime==1.31.0`，导出 `common_old.onnx` 与 8210 类字符表，blank 在 0 号位）。
-- 输入 float32 `[1,1,64,W]`：RGB 等比缩放到高 64 → Lanczos3 → 灰度（Pillow 定点系数）/255；输出 `[T,1,8210]`，argmax + CTC 去重去 blank。
+- `*.onnx`、`*.dll`、`*.so`、`*.dpapi`、`.local/` 均被 `.gitignore` 排除；准备步骤见 `docs/OCR_MODEL.md`（Python 3.11 venv：`ddddocr==1.6.1` + `onnxruntime==1.31.0`，导出 `common_old.onnx` 与 8210 类字符表，blank 在 0 号位；程序不固定类别数，只要求 blank 在 0 号位、其余标签非空不重复，加载时空白图推理一次校验输出类别数）。
+- 输入 float32 `[1,1,64,W]`：RGB 等比缩放到高 64 → Lanczos3 → 灰度（Pillow 定点系数）/255；输出 `[T,1,C]`（默认 C=8210，须等于字符表项数），argmax + CTC 去重去 blank。
 - 只接受 4 位 ASCII 数字；14 张标注样本实测 11 张正确（小样本，不能当线上成功率）。改预处理/解码必须重跑单测并在说明里写清与 Pillow 的对齐/偏差。
 - `ort` 用 load-dynamic，运行时路径由菜单配置；移动运行库后需重新配置（保留同目录 providers DLL/SO）。
 
