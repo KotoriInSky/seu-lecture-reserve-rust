@@ -161,14 +161,14 @@ OPENAI_API_KEY=sk-...
 OPENAI_BASE_URL=https://api.openai.com/v1   # 可选，默认即此；也可填其他兼容服务
 SEU_VLM_MODEL=<支持图片输入的模型名>          # 必填
 SEU_VLM_REASONING_EFFORT=low                 # 可选：取值看服务，如 minimal/low/medium/high/max
-SEU_VLM_TIMEOUT=15                           # 可选：单次请求超时秒数，2–60，默认 15
+SEU_VLM_TIMEOUT=15                           # 可选：单次请求超时秒数，默认 15
 SEU_VLM_MAX_TOKENS=                          # 可选：回复长度上限，默认不发送
 ```
 
 | 变量 | 说明 |
 | --- | --- |
 | `OPENAI_API_KEY` | 接口密钥。本机模型服务不需要时可不填，此时不发送 `Authorization` 头 |
-| `OPENAI_BASE_URL` | 接口根地址（如 `https://api.openai.com/v1`），也可直接填完整的 `…/chat/completions`。必须是 `https://`；本机服务可用 `http://localhost` 或 `http://127.0.0.1` |
+| `OPENAI_BASE_URL` | 接口根地址（如 `https://api.openai.com/v1`），也可直接填完整的 `…/chat/completions`。`https://` 或 `http://` 均可（`http` 会明文传输密钥，只建议用于本机服务） |
 | `SEU_VLM_MODEL` | 模型名，必须支持图片输入 |
 | `SEU_VLM_REASONING_EFFORT` | 原样作为 `reasoning_effort` 发送，不填则不发送；可用取值因服务而异，不支持的取值由接口报错。只有推理模型支持，普通模型填了可能报 HTTP 400。验证码简单，推理模型建议 `minimal` 或 `low`，速度快得多 |
 | `SEU_VLM_TIMEOUT` | 超时按一次失败尝试计，换新验证码重试 |
@@ -191,7 +191,7 @@ seu-lecture-reserve ocr test --image captcha.png   # 实际调用一次接口，
 
 - 发送内容只有验证码图片和固定提示词，不含学号、Cookie 或讲座信息。每次预约开始前会提示图片将发到哪个主机。
 - 回复去掉首尾空白后必须正好是 4 位数字；`0472.`、`答案是0472` 等都按失败计（不从文字里抽取数字），在验证码重试次数内换新图重试。
-- 接口超时、HTTP 错误都按一次失败尝试计，不会额外重试。`401/403` 通常是密钥错误，`404` 通常是地址或模型名错误。
+- 接口超时、HTTP 错误都按一次失败尝试计，不会额外重试。出错时原样显示接口返回的错误信息（如模型名不对时服务给出的可用模型列表），其中的密钥会被替换为 `***`，最长显示 1000 字。
 - 程序只读取 `.env`，不会写入或保存 API Key；`config show`、`doctor`、日志都不显示密钥。`.env` 是明文文件，请自行保管，不要提交到仓库（本仓库的 `.gitignore` 已排除 `.env`）。
 - 网络往返通常要数秒，比本地模型（毫秒级）慢得多；开放时刻抢座时请权衡。走代理与否跟随 `network.system_proxy`。
 - 费用按所用服务计费，每次识别一次请求。

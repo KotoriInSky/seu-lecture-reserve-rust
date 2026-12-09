@@ -5,7 +5,8 @@
 - 按用户要求跳过 §10 的离线评估，直接实现。
 - VLM 设置全部来自环境变量与 `.env`（`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`SEU_VLM_MODEL`、`SEU_VLM_REASONING_EFFORT`、`SEU_VLM_TIMEOUT`、`SEU_VLM_MAX_TOKENS`），`config.json` 只有 `ocr.engine`；没有 `ocr key` 子命令和 DPAPI 存储。读取顺序：进程环境变量 > 当前目录 `.env` > 数据目录 `.env`；程序只读不写。
 - 新增推理强度设置，原样作为 `reasoning_effort` 发送；不发送 `temperature` 和 `detail`；`max_tokens` 仅在设置时发送。
-- 暂未实现 `fallback_onnx`、401/403 立即停止本场；接口错误一律按一次失败尝试计。
+- 暂未实现 `fallback_onnx`、401/403 立即停止本场；接口错误一律按一次失败尝试计，并原样显示接口返回的错误（密钥打码、最长 1000 字），不再自行解释状态码。
+- 设置项只做最基本的检查（地址可解析且为 http/https、超时为正整数、`max_tokens` 为整数），推理强度等取值原样发送，由服务端判断。
 - 代码位于 `src/vlm.rs`（设置、`.env` 解析、请求构造、回复解析、HTTP 客户端）与 `src/ocr.rs` 的 `Recognizer` 枚举。
 
 ## 1. 背景与目标

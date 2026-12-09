@@ -93,43 +93,28 @@ impl VlmSettings {
             .to_owned();
         let url =
             url::Url::parse(&base_url).with_context(|| format!("{ENV_BASE_URL} 不是有效网址"))?;
-        let local = matches!(
-            url.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-        );
         ensure!(
-            url.scheme() == "https" || (url.scheme() == "http" && local),
-            "{ENV_BASE_URL} 必须是 https 地址（本机服务可用 http://localhost）"
+            matches!(url.scheme(), "https" | "http"),
+            "{ENV_BASE_URL} 应以 https:// 或 http:// 开头"
         );
         let model = first(MODEL_KEYS)
             .with_context(|| format!("未设置模型名（在 .env 中写 {}）", MODEL_KEYS.join(" 或 ")))?
             .to_owned();
-        let reasoning_effort = first(REASONING_KEYS).map(str::to_ascii_lowercase);
-        // Levels differ by provider (none/minimal/low/medium/high/xhigh/max…);
-        // pass the value through and let the API reject what it does not support.
-        if let Some(effort) = &reasoning_effort {
-            ensure!(
-                effort.len() <= 20
-                    && effort
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-                "推理强度只能包含字母、数字、- 和 _（例如 low、high、max）"
-            );
-        }
+        // Sent verbatim; the provider decides which levels it supports and its
+        // error is shown as-is.
+        let reasoning_effort = first(REASONING_KEYS).map(str::to_owned);
         let timeout = match get(ENV_TIMEOUT) {
             None => DEFAULT_TIMEOUT,
             Some(t) => t
                 .parse::<u64>()
                 .ok()
-                .filter(|t| (2..=60).contains(t))
-                .with_context(|| format!("{ENV_TIMEOUT} 应为 2–60 之间的秒数"))?,
+                .filter(|t| *t > 0)
+                .with_context(|| format!("{ENV_TIMEOUT} 应为正整数秒数"))?,
         };
         let max_tokens = get(ENV_MAX_TOKENS)
             .map(|t| {
                 t.parse::<u32>()
-                    .ok()
-                    .filter(|t| *t > 0)
-                    .with_context(|| format!("{ENV_MAX_TOKENS} 应为正整数"))
+                    .with_context(|| format!("{ENV_MAX_TOKENS} 应为整数"))
             })
             .transpose()?;
         Ok(Self {
@@ -265,6 +250,27 @@ fn truncate(text: &str) -> String {
     text.chars().take(80).collect()
 }
 
+/// Error text for display: whitespace collapsed, at most 1000 characters.
+fn cap(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(1000).collect();
+    if flat.chars().count() > 1000 {
+        out.push('…');
+    }
+    out
+}
+
+/// The error and its causes, e.g. "error sending request: … timed out".
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(e) = source {
+        parts.push(e.to_string());
+        source = e.source();
+    }
+    parts.join(": ")
+}
+
 pub struct VlmOcr {
     settings: VlmSettings,
     client: reqwest::blocking::Client,
@@ -299,27 +305,31 @@ impl VlmOcr {
             request = request.bearer_auth(key);
         }
         let response = request.send().map_err(|e| {
-            let kind = if e.is_timeout() {
-                "超时"
-            } else {
-                "连接失败"
-            };
-            anyhow::anyhow!("VLM 接口{kind}（{host}）")
+            anyhow::anyhow!("VLM 接口请求失败（{host}）：{}", self.mask(&chain(&e)))
         })?;
         let status = response.status();
-        if !status.is_success() {
-            let hint = match status.as_u16() {
-                401 | 403 => "，请检查 OPENAI_API_KEY",
-                404 => "，请检查 OPENAI_BASE_URL 与 SEU_VLM_MODEL",
-                429 => "，请求过多或额度不足",
-                _ => "",
-            };
-            bail!("VLM 接口返回 HTTP {}（{host}）{hint}", status.as_u16());
-        }
-        let body: Value = response
-            .json()
-            .map_err(|_| anyhow::anyhow!("VLM 接口回复不是 JSON（{host}）"))?;
+        let text = response.text().unwrap_or_default();
+        // Show the provider's own error verbatim (key masked, length capped).
+        ensure!(
+            status.is_success(),
+            "VLM 接口返回 HTTP {}（{host}）：{}",
+            status.as_u16(),
+            self.mask(&cap(&text))
+        );
+        let body: Value = serde_json::from_str(&text).map_err(|_| {
+            anyhow::anyhow!(
+                "VLM 接口回复不是 JSON（{host}）：{}",
+                self.mask(&cap(&text))
+            )
+        })?;
         parse_response(&body)
+    }
+
+    fn mask(&self, text: &str) -> String {
+        match &self.settings.api_key {
+            Some(key) if !key.is_empty() => text.replace(key.as_str(), "***"),
+            _ => text.to_owned(),
+        }
     }
 
     pub fn recognize(&mut self, image: &[u8]) -> Result<String> {
@@ -385,24 +395,41 @@ mod tests {
             assert_eq!(s.base_url, "https://api.example.com/v1");
             assert_eq!(s.reasoning_effort.as_deref(), Some("max"));
         }
-        assert_eq!(s.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(s.reasoning_effort.as_deref(), Some("LOW"));
         assert_eq!((s.timeout.as_secs(), s.max_tokens), (30, Some(64)));
+        // Plain http to any host and any reasoning value are passed through.
+        let s = VlmSettings::from_vars(&vars(&[
+            ("SEU_VLM_MODEL", "m"),
+            ("OPENAI_BASE_URL", "http://example.com/v1"),
+            ("SEU_VLM_REASONING_EFFORT", "very high"),
+        ]))
+        .unwrap();
+        assert_eq!(s.reasoning_effort.as_deref(), Some("very high"));
 
         for bad in [
             vec![],
             vec![
                 ("SEU_VLM_MODEL", "m"),
-                ("OPENAI_BASE_URL", "http://example.com/v1"),
+                ("OPENAI_BASE_URL", "ftp://example.com/v1"),
             ],
-            vec![
-                ("SEU_VLM_MODEL", "m"),
-                ("SEU_VLM_REASONING_EFFORT", "low high"),
-            ],
-            vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_TIMEOUT", "1")],
-            vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_MAX_TOKENS", "0")],
+            vec![("SEU_VLM_MODEL", "m"), ("OPENAI_BASE_URL", "not a url")],
+            vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_TIMEOUT", "0")],
+            vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_MAX_TOKENS", "many")],
         ] {
             assert!(VlmSettings::from_vars(&vars(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn error_text_is_flattened_and_capped() {
+        assert_eq!(
+            cap("{
+  \"error\": \"bad\"
+}"),
+            "{ \"error\": \"bad\" }"
+        );
+        let long = "x".repeat(1500);
+        assert_eq!(cap(&long).chars().count(), 1001);
     }
 
     #[test]
