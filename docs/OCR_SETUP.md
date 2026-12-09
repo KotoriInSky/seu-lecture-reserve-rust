@@ -1,0 +1,123 @@
+# OCR 配置速查
+
+预约时程序要自动识别 4 位数字验证码，需要三个本地文件。Release 压缩包和源码仓库都**不含**这些文件，需按本文自行准备一次。只读查询（`list`、`只读查询讲座`）不需要 OCR。
+
+模型格式、预处理和解码细节见 [OCR 模型配置](OCR_MODEL.md)；本文只讲怎么准备和填写。
+
+## 1. 需要哪三个文件
+
+| 配置键 | 文件 | 说明 |
+| --- | --- | --- |
+| `ocr.model` | `common_old.onnx` | ddddocr 1.6.1 默认模型，约 13.6 MB，各平台通用 |
+| `ocr.charset` | `ddddocr-charset.json` | 字符表（8210 项）及预处理配置，各平台通用 |
+| `ocr.runtime` | ONNX Runtime 动态库 | **必须与程序的系统和架构一致**，见下表 |
+
+| 程序版本 | `ocr.runtime` 填写的文件 |
+| --- | --- |
+| Windows x64 | `onnxruntime.dll` |
+| Linux x64 / ARM64 | `libonnxruntime.so` 或带版本号的 `libonnxruntime.so.1.x.y` |
+| macOS | `libonnxruntime.dylib` 或带版本号的 `libonnxruntime.1.x.y.dylib` |
+
+运行库目录里的其他文件（如 `onnxruntime_providers_shared.dll` / `libonnxruntime_providers_shared.so`）要留在同一目录，不要只拷走主库。
+
+## 2. 准备文件
+
+需要 Python 3.11 及以上（只在准备时用一次，程序运行不需要 Python）。在任意空目录执行。
+
+**Windows（PowerShell）**
+
+```powershell
+python -m venv ocr-venv
+.\ocr-venv\Scripts\python.exe -m pip install ddddocr==1.6.1 onnxruntime==1.31.0
+```
+
+**Linux / macOS**
+
+```bash
+python3 -m venv ocr-venv
+ocr-venv/bin/python -m pip install ddddocr==1.6.1 onnxruntime==1.31.0
+```
+
+Ubuntu 提示缺少 venv 时先 `sudo apt install python3-venv`。
+
+然后把下面的脚本保存为 `export_ocr.py`，用刚才环境里的 Python 运行（Windows：`.\ocr-venv\Scripts\python.exe export_ocr.py`；Linux/macOS：`ocr-venv/bin/python export_ocr.py`）：
+
+```python
+import json
+import shutil
+from pathlib import Path
+
+import ddddocr
+import onnxruntime
+
+output = Path('ocr-files')
+output.mkdir(exist_ok=True)
+ocr = ddddocr.DdddOcr(show_ad=False)
+charset = ocr.ocr_engine.get_charset()
+assert len(charset) == 8210 and charset[0] == ''
+config = dict(charset=charset, word=False, image=[-1, 64], channel=1)
+(output / 'ddddocr-charset.json').write_text(
+    json.dumps(config, ensure_ascii=False), encoding='utf-8')
+shutil.copyfile(Path(ddddocr.__file__).parent / 'common_old.onnx',
+                output / 'common_old.onnx')
+
+capi = Path(onnxruntime.__file__).parent / 'capi'
+print('模型与字符表:', output.resolve())
+print('运行库目录:  ', capi.resolve())
+for f in sorted(capi.iterdir()):
+    if 'onnxruntime' in f.name and (f.suffix in ('.dll', '.so', '.dylib') or '.so.' in f.name):
+        print('   ', f.name)
+```
+
+脚本会打印模型目录和运行库目录，并列出目录里的运行库文件。按第 1 节的表选出 `ocr.runtime` 要填的那个文件。
+
+建议把 `ocr-files` 和整个运行库目录一起移到固定位置，例如 Windows 的 `%LOCALAPPDATA%\SEU\LectureReserve\models`，之后再填路径。删除 `ocr-venv` 前，务必先把运行库目录拷出来。
+
+> pip 装的 `onnxruntime` 与当前 Python 的架构一致。程序是 ARM64 版时，要用 ARM64 的 Python 来准备运行库；x64 Python 装出来的库，ARM64 程序加载不了。
+
+## 3. 填写路径
+
+三选一，效果相同（都写入当前 `config.json`）：
+
+- **交互菜单**：选 `配置 OCR 文件`（或在 REPL 输入 `/ocr`），依次填写三个**完整路径**。
+- **命令行**：
+
+  ```powershell
+  seu-lecture-reserve config set ocr.model   "E:\ocr\common_old.onnx"
+  seu-lecture-reserve config set ocr.charset "E:\ocr\ddddocr-charset.json"
+  seu-lecture-reserve config set ocr.runtime "E:\ocr\onnxruntime\capi\onnxruntime.dll"
+  ```
+
+  `config set` 会检查文件是否存在；文件暂时不在时可加 `--force`。
+- **只用于本次**：`book` 加 `--ocr-model`、`--ocr-charset`、`--ocr-runtime`，不写回配置。
+
+WSL 访问 Windows 磁盘时路径写成 `/mnt/e/...`，但运行库必须是 Linux 的 `.so`，不能用 Windows 的 DLL。
+
+## 4. 验证（都不联网）
+
+```powershell
+seu-lecture-reserve ocr path                        # 三个路径及是否存在
+seu-lecture-reserve ocr check                       # 实际加载模型、字符表和运行库
+seu-lecture-reserve ocr test --image captcha.png    # 可选：对一张验证码图片做离线识别
+```
+
+三个文件都存在时 REPL 底栏显示 `[OCR:就绪]`，路径失效时显示 `[OCR:路径失效]`；底栏只检查文件是否存在，能否加载以 `ocr check` 为准。`doctor` 也会一并检查 OCR。
+
+## 5. 常见问题
+
+| 现象 | 处理 |
+| --- | --- |
+| `ocr path` 显示文件不存在 | 文件被移动或删除；重新填写路径 |
+| `Cannot initialize ONNX Runtime` 或加载动态库失败 | 运行库与程序的系统或架构不匹配，或同目录的 providers 库没有一起拷过来 |
+| `Expected one OCR input named input1` | `ocr.model` 填的不是 `common_old.onnx` |
+| 字符表报错 | `ocr.charset` 不是本文脚本导出的 JSON，或文件不完整 |
+| macOS 提示无法验证开发者 | 对下载的程序执行 `xattr -d com.apple.quarantine seu-lecture-reserve` 后再运行 |
+| 识别出的不是 4 位数字 | 程序不会补零或纠正，本次尝试按失败计；每场最多重试 `booking.captcha_retries` 次（默认 2） |
+
+识别不保证 100% 正确：开发阶段 14 张样本对了 11 张。预约结果一律以学校的预约记录核验为准。
+
+## 6. 验证范围
+
+Windows x64 与 Linux x64（WSL2）已用上述流程实测。Windows ARM64、Linux ARM64 和 macOS 只做了编译，OCR 运行库加载**未实测**；遇到问题请附上 `ocr check -v` 的输出反馈。
+
+模型与运行库分别适用 [ddddocr](https://github.com/sml2h3/ddddocr) 和 [ONNX Runtime](https://github.com/microsoft/onnxruntime) 的许可。

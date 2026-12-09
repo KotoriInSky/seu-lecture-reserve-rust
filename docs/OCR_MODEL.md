@@ -1,5 +1,7 @@
 # ddddocr 模型配置
 
+> 只想快速配好？看 [OCR 配置速查](OCR_SETUP.md)。本文是模型格式与实现细节的参考。
+
 以下文件准备示例使用 Windows。Linux/WSL2 可共用模型和字符表，但需要 Linux ONNX Runtime `.so` 动态库，见 [Linux 与 WSL2](LINUX.md)。
 
 ## 运行所需文件

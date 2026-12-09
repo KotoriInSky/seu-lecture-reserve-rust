@@ -2,7 +2,7 @@
 
 东南大学研究生讲座预约工具，支持筛选、多选、验证码识别和时间冲突检查。
 
-版本 `2.0.1`，可自行编译，或从 [Releases](https://github.com/KotoriInSky/seu-lecture-reserve-rust/releases) 下载预编译版本（Windows / Linux / macOS，x64 与 ARM64；不含 OCR 模型和 ONNX Runtime，准备方法见 [OCR 模型](docs/OCR_MODEL.md)）。更新说明见 [CHANGELOG](CHANGELOG.md)。
+版本 `2.0.1`，可自行编译，或从 [Releases](https://github.com/KotoriInSky/seu-lecture-reserve-rust/releases) 下载预编译版本（Windows / Linux / macOS，x64 与 ARM64；不含 OCR 模型和 ONNX Runtime，准备方法见 [OCR 配置速查](docs/OCR_SETUP.md)）。更新说明见 [CHANGELOG](CHANGELOG.md)。
 
 ## 编译
 
@@ -21,7 +21,7 @@ Windows 运行 `.\target\release\seu-lecture-reserve.exe`；Linux 运行 `./targ
 启动后在 `seu ▸` 提示符下回车打开菜单，或输入 `/help` 查看 `/list`、`/book` 等命令；`Esc` 返回上一级，`/quit` 退出。
 
 1. 选择 `只读查询讲座`，输入一卡通号和统一认证密码。
-2. 按 [OCR 配置](docs/OCR_MODEL.md) 准备模型、字符表和运行库，在 `配置 OCR 文件` 中填写路径。
+2. 按 [OCR 配置速查](docs/OCR_SETUP.md) 准备模型、字符表和运行库，在 `配置 OCR 文件` 中填写路径。
 3. 在 `指定讲座完整名称` 里填好要抢的讲座，选择 `查询并选择讲座预约`。尚未开放时会按开放时间等待（开放前 30 分钟内启动），底部显示倒计时；一旦有余票直接提交，不再二次确认。未指定名称时从列表里勾选。
 
 程序核验预约结果后回到菜单。当前不提供定时、候补或并发预约。OCR 文件需另行准备，程序运行无需 Python、浏览器或显卡。
