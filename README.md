@@ -2,7 +2,7 @@
 
 东南大学研究生讲座预约工具，支持筛选、多选、验证码识别和时间冲突检查。
 
-版本 `2.0.1`，可自行编译，或从 [Releases](https://github.com/KotoriInSky/seu-lecture-reserve-rust/releases) 下载预编译版本（Windows / Linux / macOS，x64 与 ARM64；不含 OCR 模型和 ONNX Runtime，准备方法见 [OCR 配置速查](docs/OCR_SETUP.md)）。更新说明见 [CHANGELOG](CHANGELOG.md)。
+版本 `2.0.2`，可自行编译，或从 [Releases](https://github.com/KotoriInSky/seu-lecture-reserve-rust/releases) 下载预编译版本（Windows / Linux / macOS，x64 与 ARM64；不含 OCR 模型和 ONNX Runtime，准备方法见 [OCR 配置速查](docs/OCR_SETUP.md)）。更新说明见 [CHANGELOG](CHANGELOG.md)。
 
 ## 编译
 

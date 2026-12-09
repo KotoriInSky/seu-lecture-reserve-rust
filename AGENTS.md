@@ -5,7 +5,7 @@
 
 ## 0. 30 秒速览
 
-- **项目**：东南大学讲座预约的 **Rust CLI 2.0.1**（edition 2024，GPL-3.0-only），交互 REPL + 参数化子命令；不是服务端，也不使用 Selenium。
+- **项目**：东南大学讲座预约的 **Rust CLI 2.0.2**（edition 2024，GPL-3.0-only），交互 REPL + 参数化子命令；不是服务端，也不使用 Selenium。
 - **入口**：`cargo run --release --locked` → `target/release/seu-lecture-reserve(.exe)`。无参数进 REPL（`seu ▸`，回车开菜单，`/` 命令，`Esc` 逐级返回）；子命令 `login`/`logout`/`list`/`watch`/`book`/`config`/`ocr`/`doctor`/`completions`/`version`（CLI 2.0 M1–M4 已完成，见 `docs/CLI_SPEC.md`，含 §11 实施后调整）。预约不再二次确认：目标确定（指定名称/`--id`/勾选完成）后有余票即提交；非交互运行 `book` 必须加 `--yes`（仅单场），`--fast` 须配 `--yes`。
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
