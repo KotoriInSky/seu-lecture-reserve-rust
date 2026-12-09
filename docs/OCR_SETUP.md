@@ -116,7 +116,41 @@ seu-lecture-reserve ocr test --image captcha.png    # 可选：对一张验证�
 
 识别不保证 100% 正确：开发阶段 14 张样本对了 11 张。预约结果一律以学校的预约记录核验为准。
 
-## 6. 验证范围
+## 6. 更换模型
+
+换模型只需要把 `ocr.model` 和 `ocr.charset` 指向新文件（运行库不用动），然后运行 `ocr check`。程序对模型格式做严格检查，不符合就直接报错、不会凑合使用：
+
+| 检查项 | 要求 |
+| --- | --- |
+| 模型输入 | 只有一个输入，名为 `input1`，float32，形状 `[N,1,64,W]`（灰度、高 64、宽度可变） |
+| 模型输出 | `[T,1,类别数]`，按 CTC 解码 |
+| 字符表 JSON | 含 `charset`、`word`、`image`、`channel`；要求 `word=false`、`image=[-1,64]`、`channel=1` |
+| 类别数 | **正好 8210 项**，第 0 项为空字符串（CTC blank） |
+| 识别结果 | 只接受 4 位 ASCII 数字 |
+
+也就是说，目前只能换成与 ddddocr 默认模型**同一套字符表**的模型。可以用 [Netron](https://netron.app/) 打开 `.onnx` 文件，查看输入名和形状。
+
+### 可以尝试的模型
+
+| 模型 | 获取方式 | 能否直接使用 |
+| --- | --- | --- |
+| ddddocr 默认模型 `common_old.onnx` | 第 2 节脚本导出 | 可以（已验证） |
+| ddddocr Beta 模型 `common.onnx` | 同一个 pip 包内；导出脚本改用 `ddddocr.DdddOcr(beta=True, show_ad=False)`，复制 `common.onnx`，并去掉 `assert` 那一行 | **未验证**：要看它的字符表是否也是 8210 项，以 `ocr check` 的结果为准 |
+| 用 [dddd_trainer](https://github.com/sml2h3/dddd_trainer) 自己训练的数字验证码模型 | 收集并标注学校验证码后训练，`ImageHeight: 64`、`ImageChannel: 1`、`Word: false`；训练完成后自动导出 ONNX | **目前不能**：自训模型的字符表通常只有数字，类别数不是 8210，会被拒绝。要用需改代码，放开 `src/ocr.rs` 中固定的 8210 类检查 |
+
+PaddleOCR、Tesseract 等其他 OCR 的预处理方式和输出格式都不同，不能直接替换。
+
+换模型前先保留原来的两个文件；新模型 `ocr check` 不通过或识别变差时，把路径改回即可。识别好坏可以用 `ocr test --image <图片>` 对几张保存下来的验证码对比，不必真的去预约。
+
+### 相关链接
+
+- ddddocr 源码与模型：<https://github.com/sml2h3/ddddocr>（包内 `ddddocr/` 目录含 `common_old.onnx`、`common.onnx`）
+- ddddocr 1.6.1（本项目验证的版本）：<https://pypi.org/project/ddddocr/1.6.1/>
+- dddd_trainer（训练并导出 ddddocr 格式模型）：<https://github.com/sml2h3/dddd_trainer>
+- ONNX Runtime 发布页（也可直接下载运行库，不经 pip；建议选与本文相同的 1.31.x，其他版本未验证）：<https://github.com/microsoft/onnxruntime/releases>
+- Netron（查看 ONNX 模型结构）：<https://netron.app/>
+
+## 7. 验证范围
 
 Windows x64 与 Linux x64（WSL2）已用上述流程实测。Windows ARM64、Linux ARM64 和 macOS 只做了编译，OCR 运行库加载**未实测**；遇到问题请附上 `ocr check -v` 的输出反馈。
 
