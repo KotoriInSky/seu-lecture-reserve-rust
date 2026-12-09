@@ -160,7 +160,7 @@ PaddleOCR、Tesseract 等其他 OCR 的预处理方式和输出格式都不同�
 OPENAI_API_KEY=sk-...
 OPENAI_BASE_URL=https://api.openai.com/v1   # 可选，默认即此；也可填其他兼容服务
 SEU_VLM_MODEL=<支持图片输入的模型名>          # 必填
-SEU_VLM_REASONING_EFFORT=low                 # 可选：none/minimal/low/medium/high/xhigh
+SEU_VLM_REASONING_EFFORT=low                 # 可选：取值看服务，如 minimal/low/medium/high/max
 SEU_VLM_TIMEOUT=15                           # 可选：单次请求超时秒数，2–60，默认 15
 SEU_VLM_MAX_TOKENS=                          # 可选：回复长度上限，默认不发送
 ```
@@ -168,9 +168,9 @@ SEU_VLM_MAX_TOKENS=                          # 可选：回复长度上限，默
 | 变量 | 说明 |
 | --- | --- |
 | `OPENAI_API_KEY` | 接口密钥。本机模型服务不需要时可不填，此时不发送 `Authorization` 头 |
-| `OPENAI_BASE_URL` | 必须是 `https://`；本机服务可用 `http://localhost` 或 `http://127.0.0.1` |
+| `OPENAI_BASE_URL` | 接口根地址（如 `https://api.openai.com/v1`），也可直接填完整的 `…/chat/completions`。必须是 `https://`；本机服务可用 `http://localhost` 或 `http://127.0.0.1` |
 | `SEU_VLM_MODEL` | 模型名，必须支持图片输入 |
-| `SEU_VLM_REASONING_EFFORT` | 原样作为 `reasoning_effort` 发送；不填则不发送。只有推理模型支持，普通模型填了可能报 HTTP 400。验证码简单，推理模型建议 `minimal` 或 `low`，速度快得多 |
+| `SEU_VLM_REASONING_EFFORT` | 原样作为 `reasoning_effort` 发送，不填则不发送；可用取值因服务而异，不支持的取值由接口报错。只有推理模型支持，普通模型填了可能报 HTTP 400。验证码简单，推理模型建议 `minimal` 或 `low`，速度快得多 |
 | `SEU_VLM_TIMEOUT` | 超时按一次失败尝试计，换新验证码重试 |
 | `SEU_VLM_MAX_TOKENS` | 原样作为 `max_tokens` 发送。推理模型的推理过程也计入上限，设太小会拿不到答案，不确定就不填 |
 
@@ -200,6 +200,6 @@ seu-lecture-reserve ocr test --image captcha.png   # 实际调用一次接口，
 
 ## 8. 验证范围
 
-Windows x64 与 Linux x64（WSL2）已用上述本地模型流程实测。VLM 接口识别只做了单元测试与离线配置检查，尚未用真实接口和学校验证码实测。Windows ARM64、Linux ARM64 和 macOS 只做了编译，OCR 运行库加载**未实测**；遇到问题请附上 `ocr check -v` 的输出反馈。
+Windows x64 与 Linux x64（WSL2）已用上述本地模型流程实测。VLM 接口识别 2026-12-09 用 `deepseek-flash` 实测了 3 张已知答案的学校验证码：默认推理强度对 1 张（耗时 1.4–7.4 秒），`low` 对 1 张，`max` 对 0 张，同样 3 张 ddddocr 全对。样本极少，仅说明接口可用；就这批验证码而言，本地模型更准也更快。Windows ARM64、Linux ARM64 和 macOS 只做了编译，OCR 运行库加载**未实测**；遇到问题请附上 `ocr check -v` 的输出反馈。
 
 模型与运行库分别适用 [ddddocr](https://github.com/sml2h3/ddddocr) 和 [ONNX Runtime](https://github.com/microsoft/onnxruntime) 的许可。

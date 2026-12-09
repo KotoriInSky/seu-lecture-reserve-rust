@@ -25,7 +25,6 @@ const MODEL_KEYS: &[&str] = &[ENV_MODEL, "OPENAI_MODEL", "MODEL_NAME"];
 const REASONING_KEYS: &[&str] = &[ENV_REASONING, "OPENAI_REASONING_EFFORT", "REASONING_EFFORT"];
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_TIMEOUT: u64 = 15;
-const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const SYSTEM_PROMPT: &str = "\
@@ -84,8 +83,12 @@ impl VlmSettings {
     pub fn from_vars(vars: &HashMap<String, String>) -> Result<Self> {
         let get = |k: &str| vars.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
         let first = |keys: &[&str]| keys.iter().find_map(|k| get(k));
-        let base_url = first(BASE_URL_KEYS)
-            .unwrap_or(DEFAULT_BASE_URL)
+        // Accept either the API base or the full endpoint people often paste.
+        let base_url = first(BASE_URL_KEYS).unwrap_or(DEFAULT_BASE_URL);
+        let base_url = base_url.trim_end_matches('/');
+        let base_url = base_url
+            .strip_suffix("/chat/completions")
+            .unwrap_or(base_url)
             .trim_end_matches('/')
             .to_owned();
         let url =
@@ -102,11 +105,15 @@ impl VlmSettings {
             .with_context(|| format!("未设置模型名（在 .env 中写 {}）", MODEL_KEYS.join(" 或 ")))?
             .to_owned();
         let reasoning_effort = first(REASONING_KEYS).map(str::to_ascii_lowercase);
+        // Levels differ by provider (none/minimal/low/medium/high/xhigh/max…);
+        // pass the value through and let the API reject what it does not support.
         if let Some(effort) = &reasoning_effort {
             ensure!(
-                REASONING_EFFORTS.contains(&effort.as_str()),
-                "推理强度应为 {} 之一",
-                REASONING_EFFORTS.join("/")
+                effort.len() <= 20
+                    && effort
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "推理强度只能包含字母、数字、- 和 _（例如 low、high、max）"
             );
         }
         let timeout = match get(ENV_TIMEOUT) {
@@ -365,6 +372,19 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(s.base_url, "http://localhost:11434/v1");
+        for full in [
+            "https://api.example.com/v1/chat/completions",
+            "https://api.example.com/v1/chat/completions/",
+        ] {
+            let s = VlmSettings::from_vars(&vars(&[
+                ("SEU_VLM_MODEL", "m"),
+                ("OPENAI_BASE_URL", full),
+                ("SEU_VLM_REASONING_EFFORT", "max"),
+            ]))
+            .unwrap();
+            assert_eq!(s.base_url, "https://api.example.com/v1");
+            assert_eq!(s.reasoning_effort.as_deref(), Some("max"));
+        }
         assert_eq!(s.reasoning_effort.as_deref(), Some("low"));
         assert_eq!((s.timeout.as_secs(), s.max_tokens), (30, Some(64)));
 
@@ -374,7 +394,10 @@ mod tests {
                 ("SEU_VLM_MODEL", "m"),
                 ("OPENAI_BASE_URL", "http://example.com/v1"),
             ],
-            vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_REASONING_EFFORT", "max")],
+            vec![
+                ("SEU_VLM_MODEL", "m"),
+                ("SEU_VLM_REASONING_EFFORT", "low high"),
+            ],
             vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_TIMEOUT", "1")],
             vec![("SEU_VLM_MODEL", "m"), ("SEU_VLM_MAX_TOKENS", "0")],
         ] {
