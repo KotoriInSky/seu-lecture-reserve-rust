@@ -174,6 +174,8 @@ SEU_VLM_MAX_TOKENS=                          # 可选：回复长度上限，默
 | `SEU_VLM_TIMEOUT` | 超时按一次失败尝试计，换新验证码重试 |
 | `SEU_VLM_MAX_TOKENS` | 原样作为 `max_tokens` 发送。推理模型的推理过程也计入上限，设太小会拿不到答案，不确定就不填 |
 
+也接受常见的同义变量名，已有的 `.env` 不用改名：地址可写 `OPENAI_API_BASE`，模型名可写 `OPENAI_MODEL` 或 `MODEL_NAME`，推理强度可写 `OPENAI_REASONING_EFFORT` 或 `REASONING_EFFORT`；同时出现时，上表中的名字优先。
+
 读取顺序：进程环境变量 > 当前目录 `.env` > 数据目录 `.env`。注意终端里已有的 `OPENAI_API_KEY` 等环境变量会覆盖 `.env`。
 
 **2. 切换识别方式**：交互菜单 `配置验证码识别` 选"VLM 接口"，或 `config set ocr.engine vlm`。切回本地：`config set ocr.engine onnx`。只想本次使用：`book --ocr-engine vlm`。

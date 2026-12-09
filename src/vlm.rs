@@ -18,6 +18,11 @@ pub const ENV_MODEL: &str = "SEU_VLM_MODEL";
 pub const ENV_REASONING: &str = "SEU_VLM_REASONING_EFFORT";
 pub const ENV_TIMEOUT: &str = "SEU_VLM_TIMEOUT";
 pub const ENV_MAX_TOKENS: &str = "SEU_VLM_MAX_TOKENS";
+/// Accepted names, first match wins: the usual OpenAI SDK names plus common
+/// alternatives, so an existing `.env` works without renaming.
+const BASE_URL_KEYS: &[&str] = &[ENV_BASE_URL, "OPENAI_API_BASE"];
+const MODEL_KEYS: &[&str] = &[ENV_MODEL, "OPENAI_MODEL", "MODEL_NAME"];
+const REASONING_KEYS: &[&str] = &[ENV_REASONING, "OPENAI_REASONING_EFFORT", "REASONING_EFFORT"];
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_TIMEOUT: u64 = 15;
 const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
@@ -58,16 +63,15 @@ impl VlmSettings {
                 sources.push(file.display().to_string());
             }
         }
-        for key in [
-            ENV_API_KEY,
-            ENV_BASE_URL,
-            ENV_MODEL,
-            ENV_REASONING,
-            ENV_TIMEOUT,
-            ENV_MAX_TOKENS,
-        ] {
+        let names = [ENV_API_KEY, ENV_TIMEOUT, ENV_MAX_TOKENS];
+        for key in names
+            .iter()
+            .chain(BASE_URL_KEYS)
+            .chain(MODEL_KEYS)
+            .chain(REASONING_KEYS)
+        {
             if let Ok(value) = std::env::var(key) {
-                vars.insert(key.to_owned(), value);
+                vars.insert((*key).to_owned(), value);
             }
         }
         sources.reverse();
@@ -79,7 +83,8 @@ impl VlmSettings {
 
     pub fn from_vars(vars: &HashMap<String, String>) -> Result<Self> {
         let get = |k: &str| vars.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
-        let base_url = get(ENV_BASE_URL)
+        let first = |keys: &[&str]| keys.iter().find_map(|k| get(k));
+        let base_url = first(BASE_URL_KEYS)
             .unwrap_or(DEFAULT_BASE_URL)
             .trim_end_matches('/')
             .to_owned();
@@ -93,14 +98,14 @@ impl VlmSettings {
             url.scheme() == "https" || (url.scheme() == "http" && local),
             "{ENV_BASE_URL} 必须是 https 地址（本机服务可用 http://localhost）"
         );
-        let model = get(ENV_MODEL)
-            .with_context(|| format!("未设置 {ENV_MODEL}（在 .env 中写入模型名）"))?
+        let model = first(MODEL_KEYS)
+            .with_context(|| format!("未设置模型名（在 .env 中写 {}）", MODEL_KEYS.join(" 或 ")))?
             .to_owned();
-        let reasoning_effort = get(ENV_REASONING).map(str::to_ascii_lowercase);
+        let reasoning_effort = first(REASONING_KEYS).map(str::to_ascii_lowercase);
         if let Some(effort) = &reasoning_effort {
             ensure!(
                 REASONING_EFFORTS.contains(&effort.as_str()),
-                "{ENV_REASONING} 应为 {} 之一",
+                "推理强度应为 {} 之一",
                 REASONING_EFFORTS.join("/")
             );
         }
@@ -375,6 +380,35 @@ mod tests {
         ] {
             assert!(VlmSettings::from_vars(&vars(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn common_openai_names_are_accepted() {
+        let s = VlmSettings::from_vars(&vars(&[
+            ("OPENAI_API_BASE", "https://example.com/v1"),
+            ("MODEL_NAME", "m1"),
+            ("REASONING_EFFORT", "minimal"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (
+                s.base_url.as_str(),
+                s.model.as_str(),
+                s.reasoning_effort.as_deref()
+            ),
+            ("https://example.com/v1", "m1", Some("minimal"))
+        );
+        // The project-specific name wins over the generic ones.
+        let s = VlmSettings::from_vars(&vars(&[
+            ("MODEL_NAME", "generic"),
+            ("OPENAI_MODEL", "openai"),
+            ("SEU_VLM_MODEL", "specific"),
+        ]))
+        .unwrap();
+        assert_eq!(s.model, "specific");
+        let s =
+            VlmSettings::from_vars(&vars(&[("OPENAI_MODEL", "o"), ("MODEL_NAME", "g")])).unwrap();
+        assert_eq!(s.model, "o");
     }
 
     #[test]

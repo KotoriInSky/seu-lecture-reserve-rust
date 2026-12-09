@@ -100,6 +100,13 @@ fn ocr_vlm(ctx: &Ctx, command: OcrCommand) -> Result<()> {
             println!("识别方式  VLM 接口（ocr.engine = vlm）");
             println!("配置      {}", settings.summary());
             println!("读取来源  {}", settings.sources.join(" > "));
+            let local = matches!(
+                settings.host().as_str(),
+                "localhost" | "127.0.0.1" | "[::1]"
+            );
+            if settings.api_key.is_none() && !local {
+                println!("注意：未设置 OPENAI_API_KEY，远程接口通常会返回 HTTP 401。");
+            }
             if matches!(command, OcrCommand::Check) {
                 println!(
                     "配置完整；未联网。实际识别请用 ocr test --image <图片>（会把图片发到接口）。"
