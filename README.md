@@ -38,6 +38,23 @@ seu-lecture-reserve doctor --network      # 遇到网络或登录问题先自检
 
 操作和筛选规则见 [使用指南](docs/USER_GUIDE.md)，逐屏菜单与子命令见 [CLI 使用说明](docs/CLI_USAGE.md)。
 
+## 验证码识别：更换模型或改用 VLM
+
+默认用本地 ddddocr 模型（`common_old.onnx`），离线、毫秒级，**推荐保持默认**。也可以：
+
+- **换成其他 ONNX 模型**：须与 ddddocr 输入输出格式一致（灰度、高 64、CTC 字符表，空白项在第 0 位），例如用 [dddd_trainer](https://github.com/sml2h3/dddd_trainer) 自训的数字模型。见 [OCR 配置速查 §6](docs/OCR_SETUP.md#6-更换模型)。
+- **改用视觉大模型（VLM）**：在 `.env` 中写 OpenAI 兼容接口的 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和模型名，再 `config set ocr.engine vlm`。见 [OCR 配置速查 §7](docs/OCR_SETUP.md#7-改用-vlm-接口识别可选)。
+
+> **效果提示**：在学校验证码上实测（2026-12-09），换用通用模型都不如默认模型：
+>
+> | 识别方式 | 结果 |
+> | --- | --- |
+> | ddddocr（默认） | 1023 张中 97.1% 输出合格 4 位数字；3 张已知答案全对；毫秒级 |
+> | PP-OCRv6 medium（通用 OCR） | 合格率仅 77.5%，常漏掉重复数字；未接入程序 |
+> | deepseek-flash（VLM） | 3 张已知答案最多对 1 张；每次 1–13 秒 |
+>
+> 样本有限，但通用 OCR 和大模型对这类带干扰线的验证码明显更弱，VLM 还慢得多，开放时刻抢座时尤其吃亏。识别错误会消耗每场有限的验证码尝试次数（默认 3 次）。VLM 还会把验证码图片发给第三方并按次计费。更换前建议先用 `ocr test --image <图片>` 对几张验证码对比。
+
 ## 平台
 
 | 平台 | 验证范围 |
