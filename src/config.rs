@@ -17,15 +17,27 @@ pub struct Credentials {
     pub password: String,
 }
 
+/// Captcha recognizer. `vlm` reads its settings from the environment and
+/// `.env` files only; nothing about it (least of all the API key) is stored here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum OcrEngine {
+    #[default]
+    Onnx,
+    Vlm,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OcrPaths {
+    pub engine: OcrEngine,
     pub model: PathBuf,
     #[serde(rename = "charset")]
     pub dictionary: PathBuf,
     pub runtime: PathBuf,
 }
 impl OcrPaths {
+    /// True when the ONNX paths are filled in (VLM settings live outside config).
     pub fn is_configured(&self) -> bool {
         [&self.model, &self.dictionary, &self.runtime]
             .iter()
@@ -384,6 +396,7 @@ pub fn migrate_legacy(text: &str) -> Result<Config> {
         ocr: legacy
             .ocr
             .map(|o| OcrPaths {
+                engine: OcrEngine::Onnx,
                 model: o.model,
                 dictionary: o.dictionary,
                 runtime: o.runtime,

@@ -111,11 +111,11 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum OcrCommand {
-    /// 显示三个 OCR 文件路径及是否存在
+    /// 显示 OCR 配置：本地模型三个路径，或 VLM 接口设置（不显示 API Key）
     Path,
-    /// 加载模型、字符表与运行库，验证可用（不联网）
+    /// 本地：加载模型、字符表与运行库；VLM：检查 .env 配置是否完整（均不联网）
     Check,
-    /// 对一张验证码图片做一次离线识别
+    /// 对一张验证码图片识别一次（本地离线；VLM 会把图片发到接口）
     Test {
         /// 验证码图片（PNG/JPEG）
         #[arg(long, value_name = "PATH")]
@@ -161,6 +161,9 @@ pub struct BookArgs {
     /// 本次使用的 ONNX Runtime 动态库（不保存）
     #[arg(long, value_name = "PATH")]
     pub ocr_runtime: Option<PathBuf>,
+    /// 本次使用的验证码识别方式（不保存）：onnx 本地模型，vlm 读取 .env 的接口配置
+    #[arg(long, value_name = "ENGINE")]
+    pub ocr_engine: Option<crate::config::OcrEngine>,
     /// 目标未开放时等待开放（booking.wait_open）
     #[arg(long)]
     pub wait_open: bool,

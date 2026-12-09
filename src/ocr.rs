@@ -1,4 +1,4 @@
-use crate::config::OcrPaths;
+use crate::config::{OcrEngine, OcrPaths};
 use anyhow::{Context, Result, ensure};
 use ort::{
     session::Session,
@@ -10,6 +10,44 @@ use ort::{
 const MAX_CLASSES: usize = 100_000;
 const HEIGHT: usize = 64;
 const MAX_WIDTH: usize = 4096;
+
+/// The configured captcha recognizer: local ONNX or a VLM API.
+pub enum Recognizer {
+    Onnx(Ocr),
+    Vlm(crate::vlm::VlmOcr),
+}
+
+impl Recognizer {
+    /// Load the engine selected by `paths.engine`. VLM settings come from the
+    /// environment and `.env` files (see [`crate::vlm::VlmSettings::load`]).
+    pub fn load(
+        paths: &OcrPaths,
+        data_dir: &std::path::Path,
+        use_system_proxy: bool,
+    ) -> Result<Self> {
+        Ok(match paths.engine {
+            OcrEngine::Onnx => Self::Onnx(Ocr::load(paths)?),
+            OcrEngine::Vlm => Self::Vlm(crate::vlm::VlmOcr::new(
+                crate::vlm::VlmSettings::load(data_dir)?,
+                use_system_proxy,
+            )?),
+        })
+    }
+
+    pub fn recognize_raw(&mut self, bytes: &[u8]) -> Result<String> {
+        match self {
+            Self::Onnx(ocr) => ocr.recognize_raw(bytes),
+            Self::Vlm(vlm) => vlm.recognize_raw(bytes),
+        }
+    }
+
+    pub fn recognize(&mut self, bytes: &[u8]) -> Result<String> {
+        match self {
+            Self::Onnx(ocr) => ocr.recognize(bytes),
+            Self::Vlm(vlm) => vlm.recognize(bytes),
+        }
+    }
+}
 
 pub struct Ocr {
     session: Session,
@@ -121,7 +159,7 @@ fn validate_charset(charset: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn validate_prediction(prediction: String) -> Result<String> {
+pub(crate) fn validate_prediction(prediction: String) -> Result<String> {
     ensure!(
         prediction.len() == 4 && prediction.bytes().all(|b| b.is_ascii_digit()),
         "OCR prediction must be exactly four ASCII digits; received {prediction:?}"

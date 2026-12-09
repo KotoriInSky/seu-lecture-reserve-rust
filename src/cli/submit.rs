@@ -10,7 +10,7 @@ use crate::{
     batch::{Backend, BatchOptions, ItemReport, ItemStatus, SubmitOutcome, run_batch},
     config::Credentials,
     domain::Lecture,
-    ocr::Ocr,
+    ocr::Recognizer,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ struct LiveBackend<'a> {
     ctx: &'a Ctx,
     client: &'a SchoolClient,
     credentials: &'a Credentials,
-    ocr: &'a mut Ocr,
+    ocr: &'a mut Recognizer,
     fast: bool,
     /// Lectures that already used their single fast-path fallback.
     fell_back: HashSet<String>,
@@ -65,10 +65,15 @@ impl LiveBackend<'_> {
         };
         let prediction = match self.ocr.recognize(&image) {
             Ok(s) => s,
-            Err(_) => {
-                log::verbose("验证码识别结果不是四位数字");
-                self.ctx
-                    .info("验证码未识别为四位数字，将在次数限制内刷新重试。");
+            Err(e) => {
+                log::verbose(format!("验证码识别失败：{e:#}"));
+                if matches!(self.ocr, Recognizer::Vlm(_)) {
+                    self.ctx
+                        .info(format!("验证码识别失败（{e:#}），将在次数限制内刷新重试。"));
+                } else {
+                    self.ctx
+                        .info("验证码未识别为四位数字，将在次数限制内刷新重试。");
+                }
                 std::thread::sleep(Duration::from_secs(1));
                 return SubmitOutcome::CaptchaRejected;
             }
@@ -128,7 +133,7 @@ impl Backend for LiveBackend<'_> {
 pub fn submit(
     ctx: &Ctx,
     session: &mut Session,
-    ocr: &mut Ocr,
+    ocr: &mut Recognizer,
     selected: &[Lecture],
     options: SubmitOptions,
 ) -> Result<Vec<ItemReport>> {

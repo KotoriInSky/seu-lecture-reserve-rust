@@ -186,8 +186,7 @@ fn show_value(ctx: &Ctx, key: &str, value: &Value) -> Result<()> {
 }
 
 fn check_ocr_path(key: &str, config: &Config) -> Result<()> {
-    if let Some(Value::String(path)) = key
-        .starts_with("ocr.")
+    if let Some(Value::String(path)) = (key.starts_with("ocr.") && key != "ocr.engine")
         .then(|| config.get(key))
         .transpose()?
     {

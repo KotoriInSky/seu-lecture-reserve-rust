@@ -10,7 +10,7 @@
 - **流程**：菜单 → 账号（Windows DPAPI 保存/复用）→ 只读查询或选择预约 → 逐场 precheck → 取验证码 → OCR → 提交 → 以预约记录核验 → 输出报告。
 - **文档分工**：`README`=编译运行；`docs/USER_GUIDE.md`=行为/筛选/存储；`docs/HTTP_PROTOCOL.md`=学校接口（2026-10-15 核实）；`docs/OCR_MODEL.md`=模型准备；`docs/LINUX.md`=WSL2；`docs/DEVELOPMENT.md`=开发与检查。**改行为要同步改对应文档。**
 - **实测状态**：Windows 已完成真实预约核验（2026-10-21）；Linux/WSL2 覆盖原生编译、OCR、真实登录、只读查询，**真实预约未验证**；macOS 未测；短信二次认证与登录图形验证码分支未实测/未实现（图形验证码分支明确报错停止）。
-- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **109 项**（80 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 107 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
+- **本机基线**（Windows x64，rustc/cargo 1.99.0，2026-10-29）：`fmt`/`clippy`/`test`/`release build` 全绿；测试 **113 项**（84 单元 + 16 `tests/core.rs` + 13 `tests/cli.rs`；Linux 为 111 项，DPAPI 往返与 `login --check` 黑盒测试是 `cfg(windows)`）。
 
 ## 1. 行为边界
 
@@ -28,7 +28,8 @@
 | `src/api.rs` | `queryActivityList.do`、`queryMyActivityList.do`、`appiontCheck.do`、`vcode.do`、`addReservation.do` 的请求与解析 | 状态判定：可预约/未开放/预约已结束/名额已满/已预约/已取消 |
 | `src/domain.rs` | `Lecture`、`Preferences`、`conflicts`、`selected_conflicts`、`filter_lectures` | 纯逻辑，最好写单测 |
 | `src/batch.rs` | `Backend` trait、`SubmitOutcome`、`run_batch`（顺序预约、重试、核验、fail-closed） | 安全语义核心，改动最危险 |
-| `src/ocr.rs` | ONNX Runtime 加载、图片预处理、argmax + CTC 解码、4 位数字校验 | 不含模型文件 |
+| `src/ocr.rs` | `Recognizer`（onnx/vlm）；ONNX Runtime 加载、图片预处理、argmax + CTC 解码、4 位数字校验 | 不含模型文件 |
+| `src/vlm.rs` | VLM 识别：`.env`/环境变量设置、请求构造、回复解析、HTTP 客户端 | 纯函数有单测；不得联网测试 |
 | `src/schedule.rs` | 轮询节奏表、服务器时钟估算、时长/时刻解析 | 纯函数；30 分钟窗口与 500 次请求上限在此定义 |
 | `src/config.rs` | `config.json` 模型/校验、键路径 get/set、`preferences.toml` 迁移、原子写 + `.bak`、`Store`（`-d`/`-c`） | 凭据永不进 `config.json`；`version`/`last_selected_ids` 只读 |
 | `src/storage.rs` | Windows DPAPI 加解密 | 非 Windows 明确 `bail`，不落明文 |
@@ -64,8 +65,8 @@ cargo build --release --locked
    - `Backend::should_stop` 只在开始新场次前检查；进行中的提交必须完成并核验，`Ctrl+C` 不得中断写请求。所有提交都经 `cli/submit.rs::submit`，不要新增第二条写路径。
    - 待核实结果只允许追加**只读**的预约记录复查（约 4 秒后一次）；`--fast` 只在学校明确拒绝（`Failed`）且非名额已满/已结束/已预约时回退一次完整流程。
 4. 所选讲座互相冲突时，提交前整体拒绝；已有预约（含线上）参与冲突检查；缓冲 0–1440 分钟。
-5. 验证码重试有上限（`BatchOptions.captcha_retries`，主程序传 2 → 每场最多 3 次尝试）；OCR 只接受 4 位 ASCII 数字，**不补零、不纠正、不替换字符**。
-6. 凭据/会话：Windows 仅 DPAPI 加密写盘；非 Windows 仅内存，**禁止新增明文回退**。
+5. 验证码重试有上限（`BatchOptions.captcha_retries`，主程序传 2 → 每场最多 3 次尝试）；OCR 只接受 4 位 ASCII 数字，**不补零、不纠正、不替换字符**。VLM 引擎（`src/vlm.rs`）同样：回复只去首尾空白，不从文本中抽取数字；接口失败按一次失败尝试计，不额外重试。
+6. 凭据/会话：Windows 仅 DPAPI 加密写盘；非 Windows 仅内存，**禁止新增明文回退**。VLM 的 API Key 只从环境变量/用户自备的 `.env` 读取，程序不写入、不进 `config.json`、不打印。
 7. 测试不得访问网络：用 fixture / `ScriptedBackend`；真实接口只通过 example（人工在场）。
 
 ## 6. 网络与真实接口（危险区）
@@ -76,6 +77,7 @@ cargo build --release --locked
 - 交互层新增提示一律走 `Prompt` trait（REPL 中自动用 `tui` 底部面板，其他情况用 inquire；单行输入用 `prompt::line`）；多选时 `Back` 不得提交。按用户 2026-10-29 要求已去掉提交前的二次确认，改为提交前打印 `submit_hint`；不要在没有用户要求时恢复或新增确认。
 - 子命令 `login`、`list`、`watch` 会真实登录/查询（只读）；`book` 会写学校数据（`--dry-run` 除外）。均仅在用户明确要求时运行，`book --yes` 绝不由 Agent 自行运行。`config`、`version`、`logout`、`ocr`、`doctor`（不带 `--network`）、`completions`、`--help` 不联网，可用 `-d <临时目录>` 安全试跑；`doctor --network` 会访问学校入口一次。
 - 入口 302 到 VPN 门户 = 网络/代理问题（按 `USER_GUIDE`、`docs/LINUX.md` 排查），不要循环重试。
+- `ocr.engine = vlm` 时 `ocr test` 和预约会把验证码图片发到 `.env` 中的接口（第三方服务、可能计费）；Agent 不得自行用真实接口跑 `ocr test`。`ocr check`/`ocr path`/`doctor`（不带 `--network`）不联网。
 - 验证码错误可能只返回 `code=-1` 文案；不要多设备/多会话同时取码，服务端验证码会互相失效。
 
 ## 7. OCR（仓库不含模型/运行库）

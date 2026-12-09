@@ -1,6 +1,12 @@
 # 设计稿：VLM 验证码识别（OpenAI 兼容接口）
 
-状态：**草案，未实施**（2026-12-09）。目标版本待定。
+状态：**已按简化方案实施**（2026-12-09），用户说明见 [OCR 配置速查 §7](OCR_SETUP.md#7-改用-vlm-接口识别可选)。下文为原始草案，与实施有以下差异（以实施为准）：
+
+- 按用户要求跳过 §10 的离线评估，直接实现。
+- VLM 设置全部来自环境变量与 `.env`（`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`SEU_VLM_MODEL`、`SEU_VLM_REASONING_EFFORT`、`SEU_VLM_TIMEOUT`、`SEU_VLM_MAX_TOKENS`），`config.json` 只有 `ocr.engine`；没有 `ocr key` 子命令和 DPAPI 存储。读取顺序：进程环境变量 > 当前目录 `.env` > 数据目录 `.env`；程序只读不写。
+- 新增推理强度设置，原样作为 `reasoning_effort` 发送；不发送 `temperature` 和 `detail`；`max_tokens` 仅在设置时发送。
+- 暂未实现 `fallback_onnx`、401/403 立即停止本场；接口错误一律按一次失败尝试计。
+- 代码位于 `src/vlm.rs`（设置、`.env` 解析、请求构造、回复解析、HTTP 客户端）与 `src/ocr.rs` 的 `Recognizer` 枚举。
 
 ## 1. 背景与目标
 

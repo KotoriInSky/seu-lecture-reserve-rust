@@ -8,10 +8,11 @@ use super::wait::{WaitEnd, targets, wait_for_open};
 use super::{Ctx, output};
 use crate::{
     api::Availability,
-    config::{Config, OcrPaths},
+    config::{Config, OcrEngine, OcrPaths},
     domain::{Lecture, filter_lectures, matches_preferences, selected_conflicts},
-    ocr::Ocr,
+    ocr::Recognizer,
     storage,
+    vlm::{ENV_API_KEY, ENV_MODEL, VlmSettings},
 };
 use anyhow::{Result, ensure};
 use std::{path::PathBuf, time::Duration};
@@ -30,7 +31,7 @@ pub fn menu(prompt: &mut impl Prompt) -> Result<Step<MenuAction>> {
         ("查询并选择讲座预约", MenuAction::Book),
         ("只读查询讲座", MenuAction::List),
         ("修改筛选与网络偏好", MenuAction::Preferences),
-        ("配置 OCR 文件", MenuAction::Ocr),
+        ("配置验证码识别", MenuAction::Ocr),
     ];
     if storage::persistence_available() {
         actions.push(("更换账号", MenuAction::SwitchAccount));
@@ -67,7 +68,7 @@ pub fn run_action(
             Ok(())
         }
         MenuAction::Ocr => {
-            match edit_ocr_paths(prompt, &ctx.config)? {
+            match edit_ocr(prompt, &ctx.config, &ctx.store.dir)? {
                 Step::Next(config) => persist(ctx, config)?,
                 Step::Back => println!("已放弃更改。"),
             }
@@ -146,7 +147,40 @@ pub fn edit_preferences(prompt: &mut impl Prompt, current: &Config) -> Result<St
     Ok(Step::Next(config))
 }
 
-pub fn edit_ocr_paths(prompt: &mut impl Prompt, current: &Config) -> Result<Step<Config>> {
+/// Choose the captcha engine, then fill in what it needs. VLM settings are
+/// only read from `.env`/the environment and shown here, never stored.
+pub fn edit_ocr(
+    prompt: &mut impl Prompt,
+    current: &Config,
+    data_dir: &std::path::Path,
+) -> Result<Step<Config>> {
+    let options = [
+        "本地 ONNX 模型（ddddocr，离线）".to_owned(),
+        "VLM 接口（OpenAI 兼容，读取 .env）".to_owned(),
+    ];
+    let engine = match next!(prompt.select("验证码识别方式", &options)) {
+        0 => OcrEngine::Onnx,
+        _ => OcrEngine::Vlm,
+    };
+    if engine == OcrEngine::Onnx {
+        let mut config = next!(edit_ocr_paths(prompt, current));
+        config.ocr.engine = OcrEngine::Onnx;
+        return Ok(Step::Next(config));
+    }
+    match VlmSettings::load(data_dir) {
+        Ok(settings) => println!("VLM 配置：{}", settings.summary()),
+        Err(e) => println!(
+            "VLM 配置不完整：{e:#}
+请在 {} 或当前目录的 .env 中设置 {ENV_MODEL}、{ENV_API_KEY} 等，详见 docs/OCR_SETUP.md。",
+            data_dir.join(".env").display()
+        ),
+    }
+    let mut config = current.clone();
+    config.ocr.engine = OcrEngine::Vlm;
+    Ok(Step::Next(config))
+}
+
+fn edit_ocr_paths(prompt: &mut impl Prompt, current: &Config) -> Result<Step<Config>> {
     let mut ask =
         |label: &str, initial: &std::path::Path, example: &str| -> Result<Step<PathBuf>> {
             let text = next!(prompt.text(label, &initial.to_string_lossy(), example));
@@ -156,6 +190,7 @@ pub fn edit_ocr_paths(prompt: &mut impl Prompt, current: &Config) -> Result<Step
         };
     let old = &current.ocr;
     let ocr = OcrPaths {
+        engine: old.engine,
         model: next!(ask(
             "ddddocr common_old.onnx 文件：",
             &old.model,
@@ -261,14 +296,21 @@ pub fn submit_hint(selected: &[Lecture]) -> String {
 pub fn book(ctx: &mut Ctx, prompt: &mut impl Prompt, slot: &mut Option<Session>) -> Result<()> {
     let mut config = ctx.config.clone();
     // Load OCR before waiting so submission can start the moment seats open.
-    if !config.ocr.is_configured() {
-        println!("预约需要配置本地 OCR 模型。");
-        match edit_ocr_paths(prompt, &config)? {
+    if config.ocr.engine == OcrEngine::Onnx && !config.ocr.is_configured() {
+        println!("预约需要配置验证码识别。");
+        match edit_ocr(prompt, &config, &ctx.store.dir)? {
             Step::Next(c) => config = c,
             Step::Back => return Ok(()),
         }
     }
-    let mut ocr = Ocr::load(&config.ocr)?;
+    let mut ocr = Recognizer::load(&config.ocr, &ctx.store.dir, config.network.system_proxy)?;
+    if let Recognizer::Vlm(vlm) = &ocr {
+        println!(
+            "验证码将发送到 {} 识别（{}）。",
+            vlm.settings().host(),
+            vlm.settings().model
+        );
+    }
     let preferences = config.filter.preferences();
     let buffer_minutes = config.filter.buffer_minutes;
     let ctx_ref: &Ctx = ctx;

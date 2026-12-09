@@ -37,7 +37,7 @@ Windows 和 Linux 使用不同的 target 目录，避免混用编译产物。
 
 `common_old.onnx` 和 `ddddocr-charset.json` 可以与 Windows 共用。Linux 需要 `libonnxruntime.so` 或带版本号的 `.so` 文件，不能使用 Windows DLL。准备步骤见 [OCR 配置](OCR_MODEL.md)。
 
-在 `配置 OCR 文件` 中填写三个文件的 Linux 绝对路径。WSL 访问 Windows 磁盘时，路径写成 `/mnt/c/...` 或 `/mnt/e/...`。同目录保留运行库附带的 `libonnxruntime_providers_shared.so`。
+在 `配置验证码识别` 中填写三个文件的 Linux 绝对路径。WSL 访问 Windows 磁盘时，路径写成 `/mnt/c/...` 或 `/mnt/e/...`。同目录保留运行库附带的 `libonnxruntime_providers_shared.so`。
 
 普通偏好默认保存在 `~/.local/share/lecturereserve/preferences.toml`；设置了 `XDG_DATA_HOME` 时则位于 `$XDG_DATA_HOME/lecturereserve/preferences.toml`。Windows 和 Linux 各自保存配置。
 

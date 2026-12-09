@@ -213,7 +213,9 @@ fn status_line(ctx: &Ctx, slot: &Option<Session>) -> String {
         "未登录"
     };
     let ocr = &ctx.config.ocr;
-    let ocr = if !ocr.is_configured() {
+    let ocr = if ocr.engine == crate::config::OcrEngine::Vlm {
+        "VLM"
+    } else if !ocr.is_configured() {
         "未配置"
     } else if [&ocr.model, &ocr.dictionary, &ocr.runtime]
         .iter()

@@ -7,8 +7,9 @@ use super::wait::{WaitEnd, wait_for_open};
 use super::{BookArgs, Ctx, commands, output};
 use crate::{
     api::{Availability, Listing},
+    config::OcrEngine,
     domain::{Lecture, filter_lectures, matches_preferences},
-    ocr::Ocr,
+    ocr::Recognizer,
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -70,6 +71,9 @@ pub fn book(ctx: &Ctx, args: &BookArgs, slot: &mut Option<Session>) -> Result<()
     if let Some(p) = &args.ocr_runtime {
         ocr_paths.runtime = p.clone();
     }
+    if let Some(engine) = args.ocr_engine {
+        ocr_paths.engine = engine;
+    }
     if !args.yes && !args.dry_run && !ctx.interactive() {
         return Err(usage(
             "预约需要人工确认，但当前禁止交互",
@@ -80,13 +84,22 @@ pub fn book(ctx: &Ctx, args: &BookArgs, slot: &mut Option<Session>) -> Result<()
     let mut ocr = if args.dry_run {
         None
     } else {
-        if !ocr_paths.is_configured() {
+        if ocr_paths.engine == OcrEngine::Onnx && !ocr_paths.is_configured() {
             return Err(usage(
                 "预约需要 OCR 模型、字符表和运行库",
                 "运行 config set ocr.model/ocr.charset/ocr.runtime，或使用 --ocr-* 参数",
             ));
         }
-        Some(Ocr::load(&ocr_paths).context("OCR 加载失败")?)
+        let ocr = Recognizer::load(&ocr_paths, &ctx.store.dir, config.network.system_proxy)
+            .context("验证码识别加载失败")?;
+        if let Recognizer::Vlm(vlm) = &ocr {
+            ctx.info(format!(
+                "验证码将发送到 {} 识别（{}）。",
+                vlm.settings().host(),
+                vlm.settings().model
+            ));
+        }
+        Some(ocr)
     };
 
     let preferences = config.filter.preferences();

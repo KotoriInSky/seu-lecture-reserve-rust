@@ -4,9 +4,10 @@ use super::session::Session;
 use super::{Ctx, OcrCommand, output};
 use crate::{
     auth::{EntryProbe, SessionExpired, probe_entry},
-    config::{Credentials, OcrPaths},
+    config::{Credentials, OcrEngine, OcrPaths},
     ocr::Ocr,
     storage,
+    vlm::{VlmOcr, VlmSettings},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -24,6 +25,9 @@ fn paths_json(paths: &OcrPaths) -> serde_json::Value {
 
 pub fn ocr(ctx: &Ctx, command: OcrCommand) -> Result<()> {
     let paths = &ctx.config.ocr;
+    if paths.engine == OcrEngine::Vlm {
+        return ocr_vlm(ctx, command);
+    }
     match command {
         OcrCommand::Path => {
             if ctx.json {
@@ -68,6 +72,60 @@ pub fn ocr(ctx: &Ctx, command: OcrCommand) -> Result<()> {
                 println!("识别结果：{raw}（四位数字，提交时会使用）");
             } else {
                 println!("识别结果：{raw:?}（不是四位数字，提交时会刷新验证码重试）");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `ocr` subcommands for the VLM engine. Only `test` touches the network.
+fn ocr_vlm(ctx: &Ctx, command: OcrCommand) -> Result<()> {
+    let settings = VlmSettings::load(&ctx.store.dir).map_err(|e| {
+        CliError::new(ErrorKind::Usage, format!("VLM 配置不完整：{e:#}"))
+            .hint("在数据目录或当前目录的 .env 中设置 SEU_VLM_MODEL、OPENAI_API_KEY 等")
+    })?;
+    match command {
+        OcrCommand::Path | OcrCommand::Check => {
+            if ctx.json {
+                return output::print_json(&json!({
+                    "engine": "vlm",
+                    "host": settings.host(),
+                    "model": settings.model,
+                    "reasoning_effort": settings.reasoning_effort,
+                    "timeout_seconds": settings.timeout.as_secs(),
+                    "api_key": settings.api_key.is_some(),
+                    "sources": settings.sources,
+                }));
+            }
+            println!("识别方式  VLM 接口（ocr.engine = vlm）");
+            println!("配置      {}", settings.summary());
+            println!("读取来源  {}", settings.sources.join(" > "));
+            if matches!(command, OcrCommand::Check) {
+                println!(
+                    "配置完整；未联网。实际识别请用 ocr test --image <图片>（会把图片发到接口）。"
+                );
+            }
+            Ok(())
+        }
+        OcrCommand::Test { image } => {
+            let bytes = std::fs::read(&image)
+                .with_context(|| format!("无法读取图片 {}", image.display()))?;
+            let mut vlm = VlmOcr::new(settings, ctx.config.network.system_proxy)?;
+            let started = std::time::Instant::now();
+            let raw = vlm.recognize_raw(&bytes)?;
+            let elapsed = started.elapsed().as_millis();
+            let trimmed = raw.trim();
+            let accepted = trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit());
+            if ctx.json {
+                output::print_json(
+                    &json!({"raw": raw, "accepted": accepted, "elapsed_ms": elapsed}),
+                )?;
+            } else if accepted {
+                println!("识别结果：{trimmed}（四位数字，提交时会使用；耗时 {elapsed} ms）");
+            } else {
+                println!(
+                    "识别结果：{raw:?}（不是四位数字，提交时会刷新验证码重试；耗时 {elapsed} ms）"
+                );
             }
             Ok(())
         }
@@ -172,7 +230,17 @@ fn local_checks(ctx: &Ctx) -> Vec<Check> {
         ));
     }
     let ocr = &ctx.config.ocr;
-    checks.push(if !ocr.is_configured() {
+    checks.push(if ocr.engine == OcrEngine::Vlm {
+        match VlmSettings::load(&ctx.store.dir) {
+            Ok(s) => check(
+                "OCR",
+                Level::Ok,
+                format!("VLM 接口：{}（未联网检查）", s.summary()),
+            ),
+            Err(e) => check("OCR", Level::Fail, format!("VLM 配置不完整：{e:#}"))
+                .hint("在 .env 中设置 SEU_VLM_MODEL、OPENAI_API_KEY 等"),
+        }
+    } else if !ocr.is_configured() {
         check("OCR", Level::Warn, "未配置（只读查询不需要）").hint("交互模式中输入 /ocr")
     } else {
         match Ocr::load(ocr) {

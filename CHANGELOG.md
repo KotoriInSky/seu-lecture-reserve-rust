@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 新增可选的 VLM 验证码识别：`ocr.engine = vlm` 时通过 OpenAI 兼容的 Chat Completions 接口识别，配置只从环境变量和 `.env` 读取（`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`SEU_VLM_MODEL`、`SEU_VLM_REASONING_EFFORT` 等），可设置推理强度。回复仍须正好是 4 位数字，接口失败按一次验证码失败计。`book --ocr-engine`、`ocr check`/`ocr test`、`doctor` 与底栏均已支持；菜单项改名为 `配置验证码识别`。
 - OCR 不再固定 8210 类字符表：任意大小的 CTC 字符表（blank 在第 0 位、其余非空且不重复）都可加载，可使用 dddd_trainer 等自训模型。加载时用空白图推理一次，模型输出类别数与字符表不一致时直接报错。
 - 新增 [OCR 配置速查](docs/OCR_SETUP.md)：三平台准备步骤、更换模型与模型来源。
 - 推送 `v*` tag 时自动编译 Windows / Linux / macOS 的 x64 与 ARM64 版本并附到 Release。

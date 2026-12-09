@@ -79,7 +79,7 @@ for f in sorted(capi.iterdir()):
 
 三选一，效果相同（都写入当前 `config.json`）：
 
-- **交互菜单**：选 `配置 OCR 文件`（或在 REPL 输入 `/ocr`），依次填写三个**完整路径**。
+- **交互菜单**：选 `配置验证码识别`（或在 REPL 输入 `/ocr`），选"本地 ONNX 模型"后依次填写三个**完整路径**。
 - **命令行**：
 
   ```powershell
@@ -150,8 +150,54 @@ PaddleOCR、Tesseract 等其他 OCR 的预处理方式和输出格式都不同�
 - ONNX Runtime 发布页（也可直接下载运行库，不经 pip；建议选与本文相同的 1.31.x，其他版本未验证）：<https://github.com/microsoft/onnxruntime/releases>
 - Netron（查看 ONNX 模型结构）：<https://netron.app/>
 
-## 7. 验证范围
+## 7. 改用 VLM 接口识别（可选）
 
-Windows x64 与 Linux x64（WSL2）已用上述流程实测。Windows ARM64、Linux ARM64 和 macOS 只做了编译，OCR 运行库加载**未实测**；遇到问题请附上 `ocr check -v` 的输出反馈。
+除了本地模型，也可以把验证码发给支持图片输入的大模型识别，接口为 OpenAI 兼容的 Chat Completions（`{OPENAI_BASE_URL}/chat/completions`）。不需要准备上面三个文件。
+
+**1. 写 `.env`。** 放在数据目录（Windows 为 `%LOCALAPPDATA%\SEU\LectureReserve\data\.env`，可用 `config path` 查看数据目录）或运行程序时的当前目录：
+
+```dotenv
+OPENAI_API_KEY=sk-...
+OPENAI_BASE_URL=https://api.openai.com/v1   # 可选，默认即此；也可填其他兼容服务
+SEU_VLM_MODEL=<支持图片输入的模型名>          # 必填
+SEU_VLM_REASONING_EFFORT=low                 # 可选：none/minimal/low/medium/high/xhigh
+SEU_VLM_TIMEOUT=15                           # 可选：单次请求超时秒数，2–60，默认 15
+SEU_VLM_MAX_TOKENS=                          # 可选：回复长度上限，默认不发送
+```
+
+| 变量 | 说明 |
+| --- | --- |
+| `OPENAI_API_KEY` | 接口密钥。本机模型服务不需要时可不填，此时不发送 `Authorization` 头 |
+| `OPENAI_BASE_URL` | 必须是 `https://`；本机服务可用 `http://localhost` 或 `http://127.0.0.1` |
+| `SEU_VLM_MODEL` | 模型名，必须支持图片输入 |
+| `SEU_VLM_REASONING_EFFORT` | 原样作为 `reasoning_effort` 发送；不填则不发送。只有推理模型支持，普通模型填了可能报 HTTP 400。验证码简单，推理模型建议 `minimal` 或 `low`，速度快得多 |
+| `SEU_VLM_TIMEOUT` | 超时按一次失败尝试计，换新验证码重试 |
+| `SEU_VLM_MAX_TOKENS` | 原样作为 `max_tokens` 发送。推理模型的推理过程也计入上限，设太小会拿不到答案，不确定就不填 |
+
+读取顺序：进程环境变量 > 当前目录 `.env` > 数据目录 `.env`。注意终端里已有的 `OPENAI_API_KEY` 等环境变量会覆盖 `.env`。
+
+**2. 切换识别方式**：交互菜单 `配置验证码识别` 选"VLM 接口"，或 `config set ocr.engine vlm`。切回本地：`config set ocr.engine onnx`。只想本次使用：`book --ocr-engine vlm`。
+
+**3. 检查**：
+
+```powershell
+seu-lecture-reserve ocr check                      # 检查 .env 是否完整，不联网
+seu-lecture-reserve ocr test --image captcha.png   # 实际调用一次接口，显示结果和耗时
+```
+
+**行为与限制**
+
+- 发送内容只有验证码图片和固定提示词，不含学号、Cookie 或讲座信息。每次预约开始前会提示图片将发到哪个主机。
+- 回复去掉首尾空白后必须正好是 4 位数字；`0472.`、`答案是0472` 等都按失败计（不从文字里抽取数字），在验证码重试次数内换新图重试。
+- 接口超时、HTTP 错误都按一次失败尝试计，不会额外重试。`401/403` 通常是密钥错误，`404` 通常是地址或模型名错误。
+- 程序只读取 `.env`，不会写入或保存 API Key；`config show`、`doctor`、日志都不显示密钥。`.env` 是明文文件，请自行保管，不要提交到仓库（本仓库的 `.gitignore` 已排除 `.env`）。
+- 网络往返通常要数秒，比本地模型（毫秒级）慢得多；开放时刻抢座时请权衡。走代理与否跟随 `network.system_proxy`。
+- 费用按所用服务计费，每次识别一次请求。
+
+提示词（`src/vlm.rs` 中的 `SYSTEM_PROMPT`）要求模型：图片中恰好 4 个数字，忽略干扰线和噪点，只回复 4 个数字，保留前导零，不确定时给出最可能的数字。
+
+## 8. 验证范围
+
+Windows x64 与 Linux x64（WSL2）已用上述本地模型流程实测。VLM 接口识别只做了单元测试与离线配置检查，尚未用真实接口和学校验证码实测。Windows ARM64、Linux ARM64 和 macOS 只做了编译，OCR 运行库加载**未实测**；遇到问题请附上 `ocr check -v` 的输出反馈。
 
 模型与运行库分别适用 [ddddocr](https://github.com/sml2h3/ddddocr) 和 [ONNX Runtime](https://github.com/microsoft/onnxruntime) 的许可。

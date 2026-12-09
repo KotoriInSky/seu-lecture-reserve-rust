@@ -9,7 +9,7 @@
 | 我想…… | 怎么做 |
 | --- | --- |
 | 验证账号、网络、查看讲座 | 菜单选 `只读查询讲座`（不需要 OCR） |
-| 配置预约用的验证码识别 | 先按 [OCR 配置](OCR_MODEL.md) 准备文件，再选 `配置 OCR 文件` |
+| 配置预约用的验证码识别 | 先按 [OCR 配置](OCR_MODEL.md) 准备文件，再选 `配置验证码识别` |
 | 改筛选条件、缓冲时间、代理 | 菜单选 `修改筛选与网络偏好` |
 | 预约讲座 | 菜单选 `查询并选择讲座预约` |
 | 换账号 | Windows 菜单选 `更换账号` |
@@ -69,7 +69,7 @@ cargo run --release --locked
 > 查询并选择讲座预约
   只读查询讲座
   修改筛选与网络偏好
-  配置 OCR 文件
+  配置验证码识别
   更换账号              ← 仅 Windows 显示
 ```
 
@@ -82,7 +82,7 @@ cargo run --release --locked
 | `/list [筛选参数] [--candidates]` | 只读列出讲座 |
 | `/login [--check]`、`/logout [--all]` | 登录（总是重新走统一认证；`--check` 只检查已保存会话）/ 清除会话 |
 | `/config` | 不带参数：逐项编辑筛选与网络偏好；带参数同 `config` 子命令，如 `/config set filter.buffer_minutes 15` |
-| `/ocr` | 配置 OCR 文件路径 |
+| `/ocr` | 配置验证码识别（本地 ONNX 路径或 VLM） |
 | `/status`、`/help [命令]`、`/clear`、`/version` | 状态、帮助、清屏、版本 |
 | `/quit`（或 `/exit`、`exit`） | 退出 |
 | `/doctor [--network]`、`/ocr path\|check\|test --image <图片>` | 自检；OCR 检查与离线识别（`/ocr` 不带参数时配置路径） |
@@ -111,7 +111,7 @@ cargo run --release --locked
 | 查询并选择讲座预约 | 加载 OCR → 登录 → 列讲座 → 按筛选生成候选（指定名称时直接作为目标，否则多选）→ 未开放则等待 → 逐场提交预约 → 核验结果 | 登录、查询，**会直接提交预约** |
 | 只读查询讲座 | 登录 → 列出全部讲座及状态、已有预约数量，然后结束 | 只读，不提交 |
 | 修改筛选与网络偏好 | 编辑筛选条件、缓冲时间、是否走系统代理 | 不联网 |
-| 配置 OCR 文件 | 填写模型、字符表、ONNX Runtime 三个路径 | 不联网 |
+| 配置验证码识别 | 选本地 ONNX 或 VLM 接口；本地需填模型、字符表、ONNX Runtime 三个路径，VLM 读取 .env | 不联网 |
 | 更换账号（仅 Windows） | 重新输入一卡通号和密码，保存新凭据并删除旧会话 | 不联网 |
 
 每项完成后回到主菜单；在主菜单按 `Esc` 回到 `seu ▸` 提示符。
@@ -158,7 +158,7 @@ cargo run --release --locked
 2. 配套的 `ddddocr-charset.json` 字符表。
 3. ONNX Runtime 动态库（Windows 为 `onnxruntime.dll`，Linux 为 `.so`），同目录保留配套的 providers 库。
 
-然后选 `配置 OCR 文件`，依次填写三个完整路径：
+然后选 `配置验证码识别`，依次填写三个完整路径：
 
 ```text
 ddddocr common_old.onnx 文件：
@@ -292,7 +292,7 @@ Windows 默认复用主程序保存的 DPAPI 凭据；Linux 会提示输入账�
 
 | 现象 | 处理 |
 | --- | --- |
-| OCR 相关英文报错（如 `Cannot initialize ONNX Runtime`、`Expected one OCR input named input1`） | OCR 三个路径失效或配置不匹配；重新选 `配置 OCR 文件`，保持 providers 库与主运行库同目录 |
+| OCR 相关英文报错（如 `Cannot initialize ONNX Runtime`、`Expected one OCR input named input1`） | OCR 三个路径失效或配置不匹配；重新选 `配置验证码识别`，保持 providers 库与主运行库同目录 |
 | `文件不存在：...` | 路径写错；填完整绝对路径，或把文件拖进终端 |
 | `当前没有符合筛选条件且可预约的讲座` | 检查开放时间、余量、筛选条件，以及是否与已有预约冲突 |
 | 无法连接 / 跳转 VPN 门户 | 检查网络和系统代理；先尝试关闭程序内的代理选项，再设置终端代理环境变量 |
@@ -355,7 +355,7 @@ seu-lecture-reserve config edit | init [--force] | reset (KEY | --all) | migrate
 | `--buffer-minutes <0-1440>` | `filter.buffer_minutes` |
 | `--proxy` / `--no-proxy` | `network.system_proxy` |
 
-参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`output.verbosity`（`quiet`/`normal`/`verbose`/`debug`）与 `output.log_file` 在未给 `-q`/`-v`/`--log-file` 时生效。
+参数只影响本次运行；加 `--save` 才写回当前配置文件。其他键：`booking.captcha_retries`（0–3，默认 2）、`booking.wait_open`、`booking.wait_timeout_seconds`（≤1800）、`booking.poll_interval_seconds`（≥5）、`ocr.engine`（`onnx`/`vlm`，VLM 设置见 [OCR 配置速查](OCR_SETUP.md#7-改用-vlm-接口识别可选)）、`ocr.model`/`ocr.charset`/`ocr.runtime`、`output.color`、`output.verbosity`、`output.log_file`、`ui.*`。`version` 和 `last_selected_ids` 只读。`output.verbosity`（`quiet`/`normal`/`verbose`/`debug`）与 `output.log_file` 在未给 `-q`/`-v`/`--log-file` 时生效。
 
 返回码：
 
@@ -403,7 +403,7 @@ seu-lecture-reserve book --id <ID> --wait-open --yes --fast --json
 - `--yes`：非交互运行（脚本、计划任务、`--json`、`--no-input`、stdin 不是终端）时必须给出，表示允许直接提交；没有它会直接报错，防止脚本误提交。仍逐场核验、结果不明即停止。
 - `--fast`：必须与 `--yes` 同用。首次尝试跳过预约检查（`appiontCheck.do`）直接取验证码提交；若被学校拒绝且原因不是名额已满/已结束/已预约，则回退完整流程再试一次。结果不明或网络错误时立即停止，不重试写请求。
 - `--captcha-retries 0–3`：验证码额外重试次数，默认 2（每场最多 3 次）。
-- `--ocr-model`/`--ocr-charset`/`--ocr-runtime` 只用于本次；`--save` 写回筛选、代理与 `booking.*`，不写 OCR 路径和 `--id`。
+- `--ocr-engine onnx|vlm`、`--ocr-model`/`--ocr-charset`/`--ocr-runtime` 只用于本次；`--save` 写回筛选、代理与 `booking.*`，不写 OCR 路径和 `--id`。
 - 结束时输出每场结果和汇总：`完成：x 成功 / y 失败 / z 跳过 / w 待核实`。`--json` 输出 `{"results":[{id,title,status,status_text,reason}],"summary":{…}}`。
 - 从快捷方式或双击单独打开的窗口里运行子命令时，程序结束前会等待回车，避免窗口立即关闭。
 

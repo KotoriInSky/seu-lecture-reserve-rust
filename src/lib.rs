@@ -7,3 +7,4 @@ pub mod domain;
 pub mod ocr;
 pub mod schedule;
 pub mod storage;
+pub mod vlm;

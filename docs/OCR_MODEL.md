@@ -13,7 +13,7 @@
 | onnxruntime.dll | Windows x64 CPU 推理运行库 |
 | onnxruntime_providers_shared.dll | 与主 DLL 配套，保留在同目录 |
 
-在“配置 OCR 文件”中填写前三项路径。模型可放任意目录，推荐 `%LOCALAPPDATA%\SEU\LectureReserve\models`。移动文件后需重新配置。
+在“配置验证码识别”中填写前三项路径。模型可放任意目录，推荐 `%LOCALAPPDATA%\SEU\LectureReserve\models`。移动文件后需重新配置。
 
 只读查询无需 OCR。正式 EXE 直接执行 ONNX，不需要安装 Python。
 
